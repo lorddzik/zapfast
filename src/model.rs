@@ -126,6 +126,20 @@ pub struct Label {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhatsAppList {
+    pub id: String,
+    pub name: String,
+    pub rule: WhatsAppListRule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhatsAppListRule {
+    Members,
+    Filter(ChatFilter),
+    Communities,
+}
+
 /// Chat-list filter chosen from the chips under the search field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChatFilter {
@@ -289,6 +303,7 @@ pub struct Chat {
     pub favorite_position: u32,
     /// Canonical group-member ids, empty until loaded.
     pub participants: Vec<String>,
+    pub member_tags: std::collections::BTreeMap<String, String>,
     /// Group description: `None` until metadata is fetched, `Some("")`
     /// when fetched without a description, otherwise the original text.
     pub group_description: Option<String>,
@@ -312,7 +327,7 @@ pub struct Chat {
     /// WhatsApp turned off, which is not the same as never having heard about
     /// it: `None` means nobody has said.
     pub ephemeral_expiration: Option<u32>,
-    /// Labels worn by this chat, in creation order. Local to this computer.
+    /// Local labels and memberships in synced custom WhatsApp lists.
     pub labels: Vec<String>,
     /// This chat's own notification sound; `None` follows Settings.
     pub notification_sound: Option<crate::settings::NotificationSound>,
@@ -342,6 +357,8 @@ pub struct GroupSettings {
     pub super_admins: Vec<String>,
 }
 
+pub const MEMBER_TAG_LIMIT: usize = 30;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LastMessage {
     pub from_me: bool,
@@ -356,6 +373,41 @@ pub struct LastMessage {
     /// "Photo" rather than the message's own text.
     pub labelled: bool,
     pub status: Delivery,
+    pub call: Option<CallStatus>,
+    pub attachment: Option<AttachmentPreview>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentPreviewKind {
+    Photo,
+    Video,
+    Gif,
+    Voice,
+    Audio,
+    Sticker,
+    Document,
+    Contact,
+}
+
+impl AttachmentPreviewKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Photo => "Photo",
+            Self::Video => "Video",
+            Self::Gif => "GIF",
+            Self::Voice => "Voice message",
+            Self::Audio => "Audio",
+            Self::Sticker => "Sticker",
+            Self::Document => "Document",
+            Self::Contact => "Contact",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentPreview {
+    pub kind: AttachmentPreviewKind,
+    pub text: String,
 }
 
 impl LastMessage {
@@ -401,6 +453,7 @@ impl Chat {
             favorite: false,
             favorite_position: 0,
             participants: Vec::new(),
+            member_tags: Default::default(),
             group_description: None,
             read_only: false,
             left: false,
@@ -569,6 +622,106 @@ pub enum Delivery {
     Read,
     Played,
     Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelReaction {
+    pub emoji: String,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Community {
+    pub id: ChatId,
+    pub name: String,
+    pub groups: Vec<CommunityGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityGroup {
+    pub id: ChatId,
+    pub name: String,
+    pub kind: CommunityGroupKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CommunityGroupKind {
+    Announcement,
+    General,
+    Group,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceKind {
+    Channel,
+    Community,
+}
+
+impl SpaceKind {
+    pub fn create_label(self) -> &'static str {
+        match self {
+            Self::Channel => "Create channel",
+            Self::Community => "Create community",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusAudience {
+    Contacts,
+    ExcludedContacts,
+    SelectedContacts,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusPrivacy {
+    pub audience: StatusAudience,
+    pub members: Vec<ChatId>,
+    pub facebook: Option<bool>,
+    pub instagram: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StatusKey {
+    pub sender: ChatId,
+    pub id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct StatusPost {
+    pub key: StatusKey,
+    pub timestamp: i64,
+    pub own: bool,
+    pub seen: bool,
+    pub color: Option<u32>,
+    pub catalog_music: bool,
+    pub channel: Option<StatusChannel>,
+    pub can_repost: bool,
+    pub thumbnail: Option<std::sync::Arc<[u8]>>,
+    pub content: Content,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusChannel {
+    pub id: ChatId,
+    pub server_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StatusReply {
+    Text(String),
+    Sticker(PathBuf),
+}
+
+impl StatusPost {
+    pub fn playable(&self) -> bool {
+        matches!(self.content, Content::Video { .. } | Content::Audio { .. })
+    }
+
+    pub fn player_id(&self) -> String {
+        format!("status:{}:{}", self.key.sender, self.key.id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -881,6 +1034,13 @@ pub enum Content {
         display_name: String,
         vcard: String,
     },
+    Event {
+        name: String,
+        description: Option<String>,
+        starts_at: Option<i64>,
+        ends_at: Option<i64>,
+        canceled: bool,
+    },
     Poll {
         question: String,
         options: Vec<String>,
@@ -1055,6 +1215,7 @@ pub enum InteractiveAction {
     Reply,
     Copy(String),
     Select(Vec<InteractiveOption>),
+    OpenChannelQuestion,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1256,6 +1417,21 @@ pub enum GalleryKind {
 }
 
 impl Content {
+    pub(crate) fn channel_question(text: String) -> Self {
+        Self::Interactive {
+            card: Some(Box::new(InteractiveCard {
+                body: text.clone(),
+                buttons: vec![InteractiveButton {
+                    label: String::new(),
+                    url: None,
+                    action: InteractiveAction::OpenChannelQuestion,
+                }],
+                ..Default::default()
+            })),
+            text,
+        }
+    }
+
     /// Whether a live location sent at `sent` has stopped by `now`: its
     /// sender ended it, or it has outlived the longest share.
     pub fn live_location_over(&self, sent: i64, now: i64) -> bool {
@@ -1304,6 +1480,13 @@ impl Content {
                 .collect(),
             Self::Poll { question, .. } => vec![question],
             Self::Contact { display_name, .. } => vec![display_name],
+            Self::Event {
+                name, description, ..
+            } => {
+                let mut fields = vec![name.as_str()];
+                fields.extend(description.as_deref());
+                fields
+            }
             Self::Location { name, .. } => name.as_deref().into_iter().collect(),
             _ => Vec::new(),
         }
@@ -1369,6 +1552,41 @@ impl Content {
     /// rather than the message's own text.
     pub fn labelled(&self) -> bool {
         !matches!(self, Self::Text { .. } | Self::Interactive { .. })
+    }
+
+    pub fn call_status(&self) -> Option<CallStatus> {
+        match self {
+            Self::Call { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    pub fn attachment_preview(&self) -> Option<AttachmentPreview> {
+        use AttachmentPreviewKind as Kind;
+        let (kind, text) = match self {
+            Self::Image { caption, .. } => (Kind::Photo, caption.as_deref()),
+            Self::Video { gif, caption, .. } => (
+                if *gif { Kind::Gif } else { Kind::Video },
+                caption.as_deref(),
+            ),
+            Self::Audio { voice_note, .. } => (
+                if *voice_note {
+                    Kind::Voice
+                } else {
+                    Kind::Audio
+                },
+                None,
+            ),
+            Self::Sticker { .. } => (Kind::Sticker, None),
+            Self::Document { file_name, .. } => (Kind::Document, Some(file_name.as_str())),
+            Self::Contact { display_name, .. } => (Kind::Contact, Some(display_name.as_str())),
+            _ => return None,
+        };
+        let text = text
+            .and_then(|text| text.lines().next())
+            .unwrap_or_default()
+            .to_owned();
+        Some(AttachmentPreview { kind, text })
     }
 
     /// [`Self::summary`] with its content label in `locale`.
@@ -1438,6 +1656,7 @@ impl Content {
                 }
             }
             Self::Contact { display_name, .. } => format!("Contact: {display_name}"),
+            Self::Event { name, .. } => format!("Event: {name}"),
             Self::Poll { question, .. } => format!("Poll: {question}"),
             Self::DisappearingTimer { seconds } => {
                 crate::util::disappearing_line(crate::i18n::Locale::English, Some(*seconds))
@@ -2058,6 +2277,8 @@ impl Contact {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
+    Status,
+    Communities,
     Chats,
     /// Every call of the account, newest first.
     Calls,
@@ -2521,6 +2742,11 @@ pub enum Dialog {
     NewChat,
     /// Manually entered number for messaging or saving a contact.
     NewContact,
+    CreateSpace(SpaceKind),
+    EditStatusPrivacy(StatusAudience),
+    ComposeStatus {
+        media: bool,
+    },
     UnlockLockedChats,
     ConfirmLockChat(ChatId),
     BlockedContacts,
@@ -2531,6 +2757,8 @@ pub enum Dialog {
     },
     /// Manages the local labels.
     Labels,
+    NewWhatsAppList,
+    MemberTag(ChatId),
     /// Confirms deleting a chat, which cannot be undone.
     ConfirmDeleteChat(ChatId),
     /// Confirms clearing a chat's messages, which cannot be undone.
@@ -2567,6 +2795,8 @@ pub enum Dialog {
         messages: Vec<String>,
     },
     CreatePoll(ChatId),
+    ShareContact(ChatId),
+    CreateChatEvent(ChatId),
     /// Picks the spot to send, from coordinates or a map link.
     SendLocation(ChatId),
     PollResults {
@@ -2740,9 +2970,40 @@ pub fn forward_limit(frequently_forwarded: bool) -> usize {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentMedia {
+    PhotoVideo,
+    Audio,
+}
+
+#[derive(Default)]
+pub struct EventDraft {
+    pub name: String,
+    pub description: String,
+    pub start: String,
+}
+
 /// Actions queued by views and applied after drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    CreateSpace(SpaceKind),
+    ShowStatusPrivacy(bool),
+    SaveStatusPrivacy(StatusAudience),
+    OpenStatus(StatusKey),
+    SeeStatus(StatusKey),
+    OpenStatusChannel(StatusKey),
+    CloseStatus,
+    StepStatus(i32),
+    DownloadStatus(StatusKey),
+    PlayStatus(StatusKey),
+    ReplyStatus(StatusKey, StatusReply),
+    LoadStatusStickers,
+    ReactStatus(StatusKey, String),
+    RepostStatus(StatusKey),
+    PostStatus {
+        text: String,
+        media: bool,
+    },
     FetchBlocklist,
     SetBlocked {
         chat: ChatId,
@@ -2844,6 +3105,16 @@ pub enum Action {
         /// Quoted message, in this chat or, for a private reply, in its group.
         quoting: Option<ReplyTarget>,
     },
+    ShareContact {
+        chat: ChatId,
+        contact: ChatId,
+    },
+    CreateChatEvent {
+        chat: ChatId,
+        name: String,
+        description: String,
+        starts_at: i64,
+    },
     ReplyInteractive {
         chat: ChatId,
         message: String,
@@ -2914,6 +3185,11 @@ pub enum Action {
     },
     /// Plays or pauses a downloaded voice or audio message.
     PlayVoice {
+        message: String,
+        path: PathBuf,
+    },
+    PlayStickerSound {
+        chat: ChatId,
         message: String,
         path: PathBuf,
     },
@@ -2993,6 +3269,7 @@ pub enum Action {
     PreviewSticker(PathBuf),
     CloseStickerPreview,
     OpenFile(PathBuf),
+    ClosePdfPreview,
     /// Opens ZapFast's log, or shows it in its folder when no application
     /// takes it, and says so when neither works.
     OpenLog(PathBuf),
@@ -3012,6 +3289,10 @@ pub enum Action {
         files: Vec<(PathBuf, String)>,
     },
     OpenUrl(String),
+    OpenChannelQuestion {
+        chat: ChatId,
+        message: String,
+    },
     CopyText(String),
     CopyImage(PathBuf),
     /// Closes the toast at this index. Only errors wait to be dismissed.
@@ -3084,6 +3365,8 @@ pub enum Action {
     },
     /// Opens or closes the composer tools menu.
     SetComposerTools(bool),
+    PickMedia(AttachmentMedia),
+    CapturePhoto,
     SendFiles(Vec<PathBuf>),
     /// Clipboard image as straight-alpha RGBA.
     PasteImage {
@@ -3224,6 +3507,19 @@ pub enum Action {
     CloseDialog,
     ToggleSidebar,
     SetChatFilter(ChatFilter),
+    OpenNewChatSidebar,
+    ToggleChatSelection,
+    ToggleSelectedChat(ChatId),
+    CreateWhatsAppList(String),
+    SetWhatsAppListMembership {
+        chat: ChatId,
+        list: String,
+        member: bool,
+    },
+    SetMemberTag {
+        chat: ChatId,
+        tag: String,
+    },
     /// Picks the chip the Calls page's history shows.
     SetCallFilter(CallFilter),
     /// Picks the label the chat list shows; `None` shows every chat.
@@ -4232,6 +4528,8 @@ mod tests {
         // A quote archived before `labelled` was kept still translates.
         assert_eq!(quote(None).summary_in(Locale::Spanish), "Foto: look");
         let last = |labelled| LastMessage {
+            call: None,
+            attachment: None,
             from_me: false,
             sender: String::new(),
             sender_name: None,

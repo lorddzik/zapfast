@@ -299,25 +299,145 @@ async fn push_favorite(client: &Client, push: FavoritePush) -> Result<Vec<u8>, S
     Ok(encoded)
 }
 
-/// A chat sticker's content hash, so copies from different messages count
-/// once, or its path when the message carries no hash.
+/// A chat sticker's plaintext digest, shared by copies sent with new media keys.
 fn archived_hash(sticker: &crate::archive::ArchivedSticker) -> String {
     sticker
         .raw
         .as_deref()
         .and_then(|raw| wa::Message::decode_from_slice(raw).ok())
         .and_then(|message| {
-            let base = message.get_base_message();
-            let sticker = base.sticker_message.as_option()?;
-            sticker_hash(
-                sticker.file_sha256.as_deref(),
-                sticker.file_enc_sha256.as_deref(),
-            )
+            let sticker = sticker_of(message.get_base_message())?;
+            sticker_hash(sticker.file_sha256.as_deref(), None)
         })
+        .or_else(|| file_hash(&sticker.path))
         .unwrap_or_else(|| sticker.path.display().to_string())
 }
 
+fn file_hash(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(super::super::sticker_store::content_hash(&bytes))
+}
+
+pub(super) struct StickerSound {
+    source: crate::archive::ArchivedStickerSound,
+    audio: wa::message::AudioMessage,
+}
+
+impl StickerSound {
+    pub(super) async fn upload(
+        mut self,
+        client: &Client,
+        dir: &Path,
+    ) -> Result<wa::message::AudioMessage, String> {
+        let size = self.audio.file_length;
+        if attachment_is_too_large(size) {
+            return Err(ATTACHMENT_LIMIT_ERROR.to_owned());
+        }
+        let bytes = if let Some(path) = &self.source.audio_path
+            && tokio::fs::metadata(path)
+                .await
+                .is_ok_and(|metadata| metadata.len() <= ATTACHMENT_DOWNLOAD_LIMIT)
+            && let Ok(bytes) = tokio::fs::read(path).await
+        {
+            bytes
+        } else {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .map_err(|error| error.to_string())?;
+            let temp = tempfile::tempdir_in(dir).map_err(|error| error.to_string())?;
+            let path = temp.path().join("sticker-audio.ogg");
+            with_attachment_deadline(attachment_deadline(size), async {
+                let error = match download_attachment(
+                    client,
+                    &self.audio,
+                    temp.path(),
+                    &path,
+                    ATTACHMENT_DOWNLOAD_LIMIT,
+                )
+                .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(error) => error,
+                };
+                let Some(jid) = Worker::jid_of(&self.source.chat) else {
+                    return Err(error);
+                };
+                let participant = jid
+                    .is_group()
+                    .then(|| Worker::jid_of(&self.source.sender))
+                    .flatten();
+                let key = self.audio.media_key.as_deref().unwrap_or_default();
+                self.audio.direct_path = Some(
+                    request_reupload(
+                        client,
+                        &jid,
+                        &self.source.id,
+                        participant.as_ref(),
+                        self.source.from_me,
+                        key,
+                        error,
+                    )
+                    .await?,
+                );
+                self.audio.url = None;
+                download_attachment(
+                    client,
+                    &self.audio,
+                    temp.path(),
+                    &path,
+                    ATTACHMENT_DOWNLOAD_LIMIT,
+                )
+                .await
+                .map(|_| ())
+            })
+            .await?;
+            tokio::fs::read(path)
+                .await
+                .map_err(|error| error.to_string())?
+        };
+        let upload = client
+            .upload(bytes, MediaType::Audio, UploadOptions::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut options = AudioOptions::default();
+        options.mimetype = self.audio.mimetype;
+        options.duration_seconds = self.audio.seconds;
+        options.ptt = self.audio.ptt;
+        options.waveform = self.audio.waveform;
+        audio_message(upload, options)
+            .audio_message
+            .take()
+            .ok_or_else(|| "Could not encode the sticker audio".to_owned())
+    }
+}
+
 impl Worker {
+    pub(super) fn sticker_sound(&self, path: &Path) -> Option<StickerSound> {
+        if !self.privacy_ready {
+            return None;
+        }
+        let hash = self
+            .recent_hashes
+            .get(path)
+            .cloned()
+            .or_else(|| file_hash(path));
+        self.archive
+            .sticker_sound_sources(Some(path), REFERENCE_SEARCH)
+            .ok()?
+            .into_iter()
+            .find_map(|source| {
+                let message = wa::Message::decode_from_slice(&source.raw).ok()?;
+                let base = message.get_base_message();
+                let sticker = sticker_of(base)?;
+                let audio = sticker_audio_of(base)?.clone();
+                let matches = match (sticker_hash(sticker.file_sha256.as_deref(), None), &hash) {
+                    (Some(digest), Some(hash)) => &digest == hash,
+                    _ => source.image_path.as_deref() == Some(path),
+                };
+                matches.then_some(StickerSound { source, audio })
+            })
+    }
+
     /// Sends the picker its lists: saved stickers, packs, Recent, which holds
     /// the phone's recent stickers and the ones we sent, newest first, minus
     /// those removed from Recent since their last use, and Received, the
@@ -325,16 +445,18 @@ impl Worker {
     pub(super) fn emit_stickers(&mut self) {
         let removed = self.archive.removed_recent_stickers().unwrap_or_default();
         let hidden = |hash: &str, used: i64| removed.get(hash).is_some_and(|at| *at >= used);
-        let mut seen = HashSet::new();
         let mut list: Vec<(i64, PathBuf, String)> = Vec::new();
         if let Ok(phone) = self.archive.phone_stickers() {
             for sticker in phone {
                 if let Some(path) = sticker.path
                     && path.exists()
-                    && !hidden(&sticker.hash, sticker.last_used)
-                    && seen.insert(sticker.hash.clone())
                 {
-                    list.push((sticker.last_used, path, sticker.hash));
+                    let hash = wa::StickerMetadata::decode_from_slice(&sticker.raw)
+                        .ok()
+                        .and_then(|meta| sticker_hash(meta.file_sha256.as_deref(), None))
+                        .or_else(|| file_hash(&path))
+                        .unwrap_or(sticker.hash);
+                    list.push((sticker.last_used, path, hash));
                 }
             }
         }
@@ -342,14 +464,14 @@ impl Worker {
             Ok(rows) => {
                 for sticker in rows {
                     let hash = archived_hash(&sticker);
-                    if !hidden(&hash, sticker.last_used) && seen.insert(hash.clone()) {
-                        list.push((sticker.last_used, sticker.path, hash));
-                    }
+                    list.push((sticker.last_used, sticker.path, hash));
                 }
             }
             Err(error) => log::warn!("could not list stickers: {error}"),
         }
         list.sort_by_key(|(when, _, _)| std::cmp::Reverse(*when));
+        let mut seen = HashSet::new();
+        list.retain(|(when, _, hash)| !hidden(hash, *when) && seen.insert(hash.clone()));
         self.recent_hashes = list
             .iter()
             .map(|(_, path, hash)| (path.clone(), hash.clone()))
@@ -390,13 +512,58 @@ impl Worker {
             .cloned()
             .collect();
         let emojis = self.sticker_emojis(&listed);
+        let audio = self.sticker_audio_paths(&listed);
         self.emit(Event::Stickers {
             favorites,
             packs,
             recent,
             received,
             emojis,
+            audio,
         });
+    }
+
+    /// Carries sound identity to the picker without exposing media keys.
+    fn sticker_audio_paths(&self, paths: &[PathBuf]) -> HashSet<PathBuf> {
+        let mut sound_paths = HashSet::new();
+        let mut sound_hashes = HashSet::new();
+        if self.privacy_ready
+            && !paths.is_empty()
+            && let Ok(rows) = self.archive.sticker_sound_sources(None, REFERENCE_SEARCH)
+        {
+            for row in rows {
+                let Ok(message) = wa::Message::decode_from_slice(&row.raw) else {
+                    continue;
+                };
+                let base = message_envelope(&message);
+                if sticker_audio_of(base).is_none() {
+                    continue;
+                }
+                sound_paths.extend(row.image_path);
+                sound_hashes.extend(
+                    sticker_of(base)
+                        .and_then(|sticker| sticker_hash(sticker.file_sha256.as_deref(), None)),
+                );
+            }
+        }
+        paths
+            .iter()
+            .filter(|path| {
+                sound_paths.contains(*path)
+                    || (!sound_hashes.is_empty()
+                        && self
+                            .recent_hashes
+                            .get(*path)
+                            .cloned()
+                            .or_else(|| {
+                                let stem = path.file_stem()?.to_str()?;
+                                digest_of_hash(stem).map(|_| stem.to_owned())
+                            })
+                            .or_else(|| file_hash(path))
+                            .is_some_and(|hash| sound_hashes.contains(&hash)))
+            })
+            .cloned()
+            .collect()
     }
 
     /// The emojis each sticker file is tagged with, read from its metadata
@@ -594,7 +761,7 @@ impl Worker {
             .into_iter()
             .filter_map(|raw| wa::Message::decode_from_slice(&raw).ok())
             .find_map(|message| {
-                let sticker = message.get_base_message().sticker_message.as_option()?;
+                let sticker = sticker_of(message.get_base_message())?;
                 let matches =
                     sticker_hash(sticker.file_sha256.as_deref(), None).as_deref() == Some(hash);
                 (matches && sticker.direct_path.is_some()).then(|| action_of_message(sticker))
@@ -651,7 +818,7 @@ impl Worker {
             return;
         };
         // Syncd timestamps are milliseconds; a missing one reads as the epoch.
-        let stamped = update.timestamp.timestamp_millis();
+        let stamped = update.timestamp.as_millis();
         if let Ok(Some(known)) = self.archive.favorite_sticker(&hash)
             && !known.pushed
             && known.updated_at > stamped
@@ -777,7 +944,7 @@ impl Worker {
             candidates.extend(rows.into_iter().filter_map(|sticker| {
                 let raw = sticker.raw.as_deref()?;
                 let message = wa::Message::decode_from_slice(raw).ok()?;
-                let found = message.get_base_message().sticker_message.as_option()?;
+                let found = sticker_of(message.get_base_message())?;
                 (sticker_hash(found.file_sha256.as_deref(), None).as_deref() == Some(hash))
                     .then_some(sticker.path)
             }));
@@ -1121,7 +1288,7 @@ impl Worker {
             .action
             .last_sticker_sent_ts
             .map(seconds)
-            .unwrap_or_else(|| update.timestamp.timestamp());
+            .unwrap_or_else(|| update.timestamp.as_secs());
         if let Err(error) = self.archive.remove_recent_sticker(&hash, at) {
             log::warn!("could not remove a recent sticker: {error}");
         }
@@ -1711,6 +1878,84 @@ mod tests {
                 _ => None,
             })
             .last()
+    }
+
+    #[test]
+    fn recent_deduplicates_sound_stickers_and_recovers_the_sound_of_a_silent_copy() {
+        use sha2::{Digest, Sha256};
+
+        let (mut worker, root, events, _commands) = sticker_worker();
+        let chat = "a@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "A").unwrap();
+        let bytes = sticker_bytes("same drawing");
+        let digest = Sha256::digest(&bytes).to_vec();
+        let file = |id: &str, at: i64, audio: bool, plain_digest: bool| {
+            let path = root.path().join(format!("{id}.webp"));
+            std::fs::write(&path, &bytes).unwrap();
+            let mut proto = wa::message::StickerMessage::default();
+            proto.file_sha256 = plain_digest.then(|| digest.clone());
+            proto.file_enc_sha256 = Some(vec![at as u8; 32]);
+            proto.mimetype = Some("image/webp".into());
+            let mut message = wa::Message::default();
+            if audio {
+                let mut sound = wa::message::AudioMessage::default();
+                sound.seconds = Some(3);
+                proto.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+                    sound,
+                )));
+                let mut inner = wa::Message::default();
+                inner.sticker_message = MessageField::some(proto);
+                let mut wrapper = wa::message::FutureProofMessage::default();
+                wrapper.message = MessageField::some(inner);
+                message.audio_sticker_message = MessageField::some(wrapper);
+            } else {
+                message.sticker_message = MessageField::some(proto);
+            }
+            let mut row = crate::archive::tests::message(chat, id, at, true);
+            row.content = classify(&message).unwrap();
+            row.content.media_mut().unwrap().path = Some(path.clone());
+            worker
+                .archive
+                .insert_message(&row, Some(&message.encode_to_vec()))
+                .unwrap();
+            path
+        };
+        let first_sound = file("sound-1", 10, true, true);
+        let second_sound = file("sound-2", 20, true, true);
+        let silent = file("silent-copy", 30, false, false);
+        let plain = receive_sticker(
+            &worker,
+            root.path(),
+            chat,
+            "plain",
+            40,
+            &sticker_bytes("plain"),
+        );
+        worker.emit_stickers();
+
+        let (recent, badges) = events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::Stickers { recent, audio, .. } => Some((recent, audio)),
+                _ => None,
+            })
+            .expect("picker event");
+        assert_eq!(recent, vec![silent.clone()]);
+        assert_eq!(badges, HashSet::from([silent.clone()]));
+        assert!(!badges.contains(&plain));
+        let recovered = worker.sticker_sound(&silent).expect("recovers older sound");
+        assert_eq!(recovered.audio.seconds, Some(3));
+        assert_eq!(
+            recovered.source.image_path.as_deref(),
+            Some(second_sound.as_path())
+        );
+        let exact = worker
+            .sticker_sound(&first_sound)
+            .expect("matches its own sound");
+        assert_eq!(
+            exact.source.image_path.as_deref(),
+            Some(first_sound.as_path())
+        );
     }
 
     #[test]

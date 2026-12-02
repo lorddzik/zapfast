@@ -18,6 +18,14 @@ use crate::model::{
 use crate::paths::{AccountDirs, AppDirs};
 use crate::settings::AccountSettings;
 
+#[derive(Clone, Copy)]
+pub(crate) enum StatusSend {
+    ReplyText,
+    ReplySticker,
+    Post,
+    Repost,
+}
+
 /// One WhatsApp account's runtime state.
 pub struct Account {
     pub id: AccountId,
@@ -86,6 +94,7 @@ pub struct Account {
     pub stickers: Vec<PathBuf>,
     pub stickers_received: Vec<PathBuf>,
     pub stickers_saved: Vec<PathBuf>,
+    pub sticker_sounds: HashSet<PathBuf>,
     pub sticker_packs: Vec<StickerPack>,
     pub stickers_pending: bool,
     pub sticker_import_pending: bool,
@@ -93,6 +102,11 @@ pub struct Account {
     pub poll_draft: PollDraft,
     /// What the location dialog has to read, cleared when it opens.
     pub location_draft: String,
+    pub attachment_contact_search: String,
+    pub attachment_contact_selection: Option<ChatId>,
+    pub camera_pending: Option<ChatId>,
+    pub chat_event_draft: crate::model::EventDraft,
+    pub chat_event_pending: Option<ChatId>,
     pub poll_creating: bool,
     pub poll_voting: HashSet<(ChatId, String)>,
     pub contact_edit: Option<(String, String)>,
@@ -112,9 +126,23 @@ pub struct Account {
     pub pair_phone: String,
     pub show_archived: bool,
     pub chat_filter: ChatFilter,
+    pub communities: Vec<crate::model::Community>,
+    pub statuses: Vec<crate::model::StatusPost>,
+    pub status_reactions: HashMap<crate::model::StatusKey, String>,
+    pub status_reacting: HashSet<crate::model::StatusKey>,
+    pub space_creating: Option<crate::model::SpaceKind>,
+    pub space_name: String,
+    pub space_description: String,
+    pub status_privacy: Option<crate::model::StatusPrivacy>,
+    pub status_privacy_saving: bool,
+    pub status_can_post: bool,
+    pub(crate) status_send: Option<StatusSend>,
+    pub channel_reactions: HashMap<ChatId, HashMap<String, Vec<crate::model::ChannelReaction>>>,
     /// The chip the Calls page's history shows.
     pub call_filter: crate::model::CallFilter,
     pub labels: Vec<Label>,
+    pub whatsapp_lists: Vec<crate::model::WhatsAppList>,
+    pub member_tag_pending: Option<ChatId>,
     /// Starred messages, newest star first, and whether the left panel lists
     /// them instead of the chats.
     pub starred: Vec<crate::archive::Starred>,
@@ -218,6 +246,7 @@ impl Account {
             download_progress: HashMap::new(),
             uploads: Vec::new(),
             stickers: Vec::new(),
+            sticker_sounds: Default::default(),
             stickers_received: Vec::new(),
             stickers_saved: Vec::new(),
             sticker_packs: Vec::new(),
@@ -226,6 +255,11 @@ impl Account {
             sticker_link: String::new(),
             poll_draft: Default::default(),
             location_draft: String::new(),
+            attachment_contact_search: String::new(),
+            attachment_contact_selection: None,
+            camera_pending: None,
+            chat_event_draft: Default::default(),
+            chat_event_pending: None,
             poll_creating: false,
             poll_voting: HashSet::new(),
             contact_edit: None,
@@ -242,8 +276,22 @@ impl Account {
             pair_phone: String::new(),
             show_archived: false,
             chat_filter,
+            communities: Vec::new(),
+            statuses: Vec::new(),
+            status_reactions: HashMap::new(),
+            status_reacting: HashSet::new(),
+            space_creating: None,
+            space_name: String::new(),
+            space_description: String::new(),
+            status_privacy: None,
+            status_privacy_saving: false,
+            status_can_post: false,
+            status_send: None,
+            channel_reactions: HashMap::new(),
             call_filter,
             labels: Vec::new(),
+            whatsapp_lists: Vec::new(),
+            member_tag_pending: None,
             starred: Vec::new(),
             show_starred: false,
             stars: HashMap::new(),

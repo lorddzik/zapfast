@@ -68,6 +68,9 @@ pub enum Destination {
     Archived,
     Locked,
     Settings,
+    Status,
+    Channels,
+    Communities,
 }
 
 impl Destination {
@@ -75,7 +78,14 @@ impl Destination {
     pub fn lit(self, app: &App) -> bool {
         let chats = app.page == Page::Chats && !app.show_starred;
         match self {
-            Self::Chats => chats && !app.show_archived && !app.locked_folder_open(),
+            Self::Chats | Self::Channels => {
+                chats
+                    && !app.show_archived
+                    && !app.locked_folder_open()
+                    && (self == Self::Channels) == app.channels_view()
+            }
+            Self::Status => app.page == Page::Status,
+            Self::Communities => app.page == Page::Communities,
             Self::Calls => app.page == Page::Calls,
             Self::Starred => app.page == Page::Chats && app.show_starred,
             Self::Archived => chats && app.show_archived,
@@ -109,11 +119,36 @@ impl Destination {
         match self {
             Self::Chats => {
                 to_chats(&mut actions);
+                if app.chat_filter == crate::model::ChatFilter::Channels {
+                    actions.push(Action::SetChatFilter(crate::model::ChatFilter::All));
+                    if app
+                        .current_chat()
+                        .is_some_and(crate::model::Chat::is_channel)
+                    {
+                        actions.push(Action::CloseChat);
+                    }
+                }
                 if app.show_archived {
                     actions.push(Action::ShowArchived(false));
                 }
                 if app.locked_folder {
                     actions.push(Action::CloseLockedFolder);
+                }
+            }
+            Self::Channels => {
+                if !self.lit(app) {
+                    to_chats(&mut actions);
+                    actions.push(Action::Search(String::new()));
+                    actions.push(Action::SetChatFilter(crate::model::ChatFilter::Channels));
+                }
+            }
+            Self::Status | Self::Communities => {
+                if !self.lit(app) {
+                    actions.push(Action::Open(if self == Self::Status {
+                        Page::Status
+                    } else {
+                        Page::Communities
+                    }));
                 }
             }
             Self::Calls => {
@@ -192,8 +227,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         .into_iter()
         .filter(|destination| destination.offered(app))
         .collect();
-        let foot = bottom.len() as f32 * (PLATE + GAP) + GAP + AVATAR + GAP;
+        let updates = [
+            Destination::Status,
+            Destination::Channels,
+            Destination::Communities,
+        ];
+        let updates_height = updates.len() as f32 * CELL;
+        let foot = bottom.len() as f32 * (PLATE + GAP)
+            + GAP
+            + AVATAR
+            + GAP
+            + if hidden { updates_height } else { 0.0 };
         let minimum = 2.0 * CELL
+            + if hidden { 0.0 } else { updates_height }
             + foot
             + if hidden {
                 CELL + GAP + MIN_AVATARS
@@ -212,6 +258,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 ui.set_height(height);
                 for destination in [Destination::Chats, Destination::Calls] {
                     destination_button(app, ui, &palette, destination, CELL);
+                }
+                if !hidden {
+                    for destination in updates {
+                        destination_button(app, ui, &palette, destination, CELL);
+                    }
                 }
                 if hidden {
                     // A cell of its own under Calls: nothing above it moves
@@ -236,6 +287,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
                 }
                 let rest = (ui.available_height() - foot).max(0.0);
                 ui.add_space(rest);
+                if hidden {
+                    for destination in updates {
+                        destination_button(app, ui, &palette, destination, CELL);
+                    }
+                }
                 for destination in bottom {
                     ui.add_space(GAP);
                     destination_button(app, ui, &palette, destination, PLATE);
@@ -289,7 +345,14 @@ fn destination_button(
     height: f32,
 ) {
     let lit = destination.lit(app);
-    let mut badge = 0;
+    let mut badge = match destination {
+        Destination::Chats => app.unread_chats(crate::model::ChatFilter::Unread) as u32,
+        Destination::Calls => app.unseen_calls(),
+        Destination::Status => app.unseen_statuses(),
+        Destination::Channels => app.unread_chats(crate::model::ChatFilter::Channels) as u32,
+        Destination::Communities => app.unread_communities(),
+        _ => 0,
+    };
     let (icon, stop, label) = match destination {
         Destination::Chats => (
             Icon::MessageCircle,
@@ -307,6 +370,33 @@ fn destination_button(
                 "{} ({})",
                 gettext(app.locale, "Calls"),
                 super::keys::label("Ctrl+Shift+2")
+            ),
+        ),
+        Destination::Status => (
+            Icon::StatusUpdates,
+            Stop::NavStatus,
+            format!(
+                "{} ({})",
+                gettext(app.locale, "Status"),
+                super::keys::label("Ctrl+Shift+5")
+            ),
+        ),
+        Destination::Channels => (
+            Icon::Channels,
+            Stop::NavChannels,
+            format!(
+                "{} ({})",
+                gettext(app.locale, "Channels"),
+                super::keys::label("Ctrl+Shift+3")
+            ),
+        ),
+        Destination::Communities => (
+            Icon::Users,
+            Stop::NavCommunities,
+            format!(
+                "{} ({})",
+                gettext(app.locale, "Communities"),
+                super::keys::label("Ctrl+Shift+4")
             ),
         ),
         Destination::Starred => (
@@ -346,7 +436,7 @@ fn destination_button(
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     theme::reveal_focus(&response);
     let spoken = if badge > 0 {
-        format!("{label}, {badge}")
+        crate::a11y::unread_destination(app.locale, &label, badge)
     } else {
         label.clone()
     };

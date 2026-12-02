@@ -565,6 +565,8 @@ pub fn populate(app: &mut App) {
             .messages
             .last()
             .map(|last| crate::model::LastMessage {
+                call: last.content.call_status(),
+                attachment: last.content.attachment_preview(),
                 labelled: last.content.labelled(),
                 from_me: last.from_me,
                 sender: last.sender.clone(),
@@ -970,6 +972,8 @@ pub fn populate(app: &mut App) {
                         chat.id.clone(),
                         last.timestamp,
                         crate::model::LastMessage {
+                            call: last.content.call_status(),
+                            attachment: last.content.attachment_preview(),
                             labelled: last.content.labelled(),
                             from_me: last.from_me,
                             sender: last.sender.clone(),
@@ -1203,6 +1207,8 @@ fn meta_ai_sample(app: &mut App) {
     let mut chat = Chat::new(id.into(), "Meta AI".into());
     chat.last_activity = now;
     chat.last = Some(crate::model::LastMessage {
+        call: reply.content.call_status(),
+        attachment: reply.content.attachment_preview(),
         labelled: reply.content.labelled(),
         from_me: false,
         sender: reply.sender.clone(),
@@ -1216,8 +1222,7 @@ fn meta_ai_sample(app: &mut App) {
     app.open_chat = Some(id.into());
 }
 
-/// A Recent shelf of animated stickers, more frames than the animation cache
-/// holds at once, for the picker's paused tiles (#165).
+/// A Recent shelf with animated stickers and a sound badge.
 fn animated_sticker_sample(app: &mut App) {
     sticker_sample(app, crate::model::StickerShelf::Recent, "");
     let dir = app.dirs.media_cache_dir().join("demo-stickers");
@@ -1243,6 +1248,7 @@ fn animated_sticker_sample(app: &mut App) {
         .chars()
         .filter_map(make)
         .collect();
+    app.sticker_sounds.extend(animated.first().cloned());
     app.stickers = animated.into_iter().chain(app.stickers.clone()).collect();
 }
 
@@ -1335,6 +1341,8 @@ fn interactive_sample(app: &mut App, with_image: bool) {
         let last = messages.last().unwrap();
         chat.last_activity = last.timestamp;
         chat.last = Some(crate::model::LastMessage {
+            call: last.content.call_status(),
+            attachment: last.content.attachment_preview(),
             labelled: last.content.labelled(),
             from_me: last.from_me,
             sender: last.sender.clone(),
@@ -2308,6 +2316,25 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.app_lock.form = Some(form);
             }
             "new-chat" => app.dialog = Some(crate::model::Dialog::NewChat),
+            "new-chat-sidebar" => {
+                app.dialog = Some(crate::model::Dialog::NewChat);
+                app.new_chat_sidebar = true;
+            }
+            "whatsapp-lists" => {
+                use crate::model::{ChatFilter, WhatsAppList, WhatsAppListRule};
+                app.whatsapp_lists = [
+                    ("1", "Groups", WhatsAppListRule::Filter(ChatFilter::Groups)),
+                    ("2", "Book club", WhatsAppListRule::Members),
+                    ("3", "Family", WhatsAppListRule::Members),
+                ]
+                .into_iter()
+                .map(|(id, name, rule)| WhatsAppList {
+                    id: format!("wa-list:{id}"),
+                    name: name.into(),
+                    rule,
+                })
+                .collect();
+            }
             // New group: two people picked and a third being looked for,
             // then the group being named.
             "new-group" | "new-group-name" | "new-group-creating" => {
@@ -2612,6 +2639,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 let mut chat = Chat::new(ME.into(), "You".into());
                 chat.last_activity = now;
                 chat.last = messages.last().map(|last| crate::model::LastMessage {
+                    call: last.content.call_status(),
+                    attachment: last.content.attachment_preview(),
                     labelled: last.content.labelled(),
                     from_me: true,
                     sender: last.sender.clone(),
@@ -2639,6 +2668,243 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                         .into();
                 app.typing.clear();
                 app.scroll_to_bottom = true;
+            }
+            "channels" | "channel-question" | "new-channel" => {
+                let mut chat = Chat::new("123@newsletter".into(), "Neighborhood bulletin".into());
+                chat.unread = 2;
+                chat.last_activity = crate::util::now();
+                let id = chat.id.clone();
+                app.chats.push(chat);
+                app.open_chat = (part == "channel-question").then(|| id.clone());
+                app.chat_filter = crate::model::ChatFilter::Channels;
+                if part == "channel-question" {
+                    let now = crate::util::now();
+                    let mut prompt = message(
+                        &id,
+                        "prompt",
+                        false,
+                        now - 120,
+                        Content::channel_question("What should we publish next?".into()),
+                    );
+                    prompt.sender = id.clone();
+                    let mut reply = message(
+                        &id,
+                        "answer",
+                        false,
+                        now - 60,
+                        Content::text("We’ll put together a picture guide for Saturday."),
+                    );
+                    reply.sender = id.clone();
+                    reply.quoted = Some(crate::model::Quoted {
+                        id: prompt.id.clone(),
+                        chat: None,
+                        sender: String::new(),
+                        sender_name: Some("What should we publish next?".into()),
+                        summary: "A guide with photographs would be great, especially if it has a map and a few ideas for where people can pause along the way.".into(),
+                        labelled: Some(false),
+                        mentions: Vec::new(),
+                    });
+                    app.channel_reactions.entry(id.clone()).or_default().insert(
+                        reply.id.clone(),
+                        vec![crate::model::ChannelReaction {
+                            emoji: "👍".into(),
+                            count: 4,
+                        }],
+                    );
+                    app.conversations.entry(id).or_default().messages = vec![prompt, reply];
+                }
+                if part == "new-channel" {
+                    app.dialog = Some(crate::model::Dialog::CreateSpace(
+                        crate::model::SpaceKind::Channel,
+                    ));
+                }
+            }
+            "communities" | "community-open" | "new-community" => {
+                use crate::model::{Community, CommunityGroup, CommunityGroupKind};
+                let mut chat = Chat::new("123@g.us".into(), "Announcements".into());
+                chat.read_only = true;
+                chat.unread = 1;
+                app.communities.push(Community {
+                    id: "321@g.us".into(),
+                    name: "Neighborhood association".into(),
+                    groups: vec![
+                        CommunityGroup {
+                            id: chat.id.clone(),
+                            name: chat.name.clone(),
+                            kind: CommunityGroupKind::Announcement,
+                        },
+                        CommunityGroup {
+                            id: SAMPLES[1].id.into(),
+                            name: SAMPLES[1].name.into(),
+                            kind: CommunityGroupKind::Group,
+                        },
+                    ],
+                });
+                app.chats.push(chat);
+                app.page = Page::Communities;
+                app.open_chat = (part == "community-open").then(|| SAMPLES[1].id.into());
+                if part == "new-community" {
+                    app.dialog = Some(crate::model::Dialog::CreateSpace(
+                        crate::model::SpaceKind::Community,
+                    ));
+                }
+            }
+            "status"
+            | "status-view"
+            | "status-photo"
+            | "status-video"
+            | "status-privacy"
+            | "status-compose"
+            | "status-privacy-except"
+            | "status-privacy-only" => {
+                use crate::model::{StatusAudience, StatusKey, StatusPost, StatusPrivacy};
+                let key = StatusKey {
+                    sender: SAMPLES[0].id.into(),
+                    id: "demo-status".into(),
+                };
+                app.statuses.push(StatusPost {
+                    key: key.clone(),
+                    own: false,
+                    seen: false,
+                    color: Some(0xff176654),
+                    catalog_music: false,
+                    channel: None,
+                    can_repost: false,
+                    thumbnail: None,
+                    timestamp: crate::util::now() - 120,
+                    content: Content::Text {
+                        text: "The garden opens at ten tomorrow.\nexample.org/garden".into(),
+                        preview: None,
+                    },
+                });
+                app.statuses.push(StatusPost {
+                    key: StatusKey {
+                        sender: SAMPLES[2].id.into(),
+                        id: "demo-viewed-status".into(),
+                    },
+                    own: false,
+                    seen: true,
+                    color: Some(0xff425a80),
+                    catalog_music: false,
+                    channel: None,
+                    can_repost: false,
+                    thumbnail: None,
+                    timestamp: crate::util::now() - 3600,
+                    content: Content::Text {
+                        text: "The book swap is on Saturday.".into(),
+                        preview: None,
+                    },
+                });
+                let earlier_slot = app.statuses.len() - 1;
+                let mut earlier = app.statuses[earlier_slot - 1].clone();
+                earlier.key.id = "demo-status-earlier".into();
+                earlier.timestamp -= 120;
+                earlier.seen = true;
+                earlier.content = Content::text("The spring planting starts this week.");
+                app.statuses.insert(earlier_slot, earlier);
+                if part == "status-view" {
+                    app.selected_status = Some(key);
+                } else if matches!(part, "status" | "status-photo") {
+                    let photo = if part == "status-photo" {
+                        stock::SPACEWALK
+                    } else {
+                        stock::DUSK
+                    };
+                    let dir = app.dirs.media_cache_dir();
+                    let mut media = media(
+                        "image/jpeg",
+                        photo.bytes.len() as u64,
+                        Some(photo.width),
+                        Some(photo.height),
+                    );
+                    media.path = Some(stock::save_photo(&dir, photo));
+                    if let Some(post) = app.statuses.last_mut() {
+                        post.thumbnail = Some(std::sync::Arc::from(photo.bytes));
+                        post.content = Content::Image {
+                            media,
+                            caption: Some(if part == "status-photo" {
+                                "A view from orbit".into()
+                            } else {
+                                "The launch, from the causeway".into()
+                            }),
+                            motion: None,
+                        };
+                        if part == "status-photo" {
+                            post.channel = Some(crate::model::StatusChannel {
+                                id: "123@newsletter".into(),
+                                server_id: Some(7),
+                            });
+                            post.can_repost = true;
+                            app.selected_status = Some(post.key.clone());
+                            app.chats.push(Chat::new(
+                                "123@newsletter".into(),
+                                "Neighborhood bulletin".into(),
+                            ));
+                        }
+                    }
+                } else if part == "status-video" {
+                    let path = std::path::PathBuf::from(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/fixtures/video/sample.mp4"
+                    ));
+                    let player = if let Some(post) = app.statuses.last_mut() {
+                        let mut media = media("video/mp4", 0, Some(320), Some(180));
+                        media.path = Some(path.clone());
+                        post.content = Content::Video {
+                            media,
+                            caption: Some("A short clip from the garden.".into()),
+                            seconds: None,
+                            gif: false,
+                            note: false,
+                        };
+                        Some((post.key.clone(), post.player_id()))
+                    } else {
+                        None
+                    };
+                    if let Some((key, id)) = player {
+                        app.selected_status = Some(key);
+                        app.video.silence();
+                        app.video.toggle(&id, &path);
+                    }
+                }
+                let privacy = StatusPrivacy {
+                    audience: match part {
+                        "status-compose" | "status-photo" => StatusAudience::SelectedContacts,
+                        "status-privacy-except" => StatusAudience::ExcludedContacts,
+                        _ => StatusAudience::Contacts,
+                    },
+                    members: if matches!(
+                        part,
+                        "status-compose" | "status-photo" | "status-privacy-except"
+                    ) {
+                        [SAMPLES[0].id, SAMPLES[2].id]
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                    facebook: Some(false),
+                    instagram: Some(false),
+                };
+                if matches!(part, "status-privacy-except" | "status-privacy-only") {
+                    app.status_privacy_edit = Some(privacy.clone());
+                    app.status_privacy_members = privacy.members.iter().cloned().collect();
+                    app.dialog = Some(crate::model::Dialog::EditStatusPrivacy(
+                        if part == "status-privacy-except" {
+                            StatusAudience::ExcludedContacts
+                        } else {
+                            StatusAudience::SelectedContacts
+                        },
+                    ));
+                }
+                app.status_privacy = Some(privacy);
+                app.status_privacy_open = part.starts_with("status-privacy");
+                app.status_can_post = matches!(part, "status-compose" | "status-photo");
+                if part == "status-compose" {
+                    app.dialog = Some(crate::model::Dialog::ComposeStatus { media: false });
+                }
+                app.page = Page::Status;
             }
             "settings" => app.page = Page::Settings,
             choice if choice.starts_with("settings-search=") => {
@@ -3454,6 +3720,8 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 let mut chat = Chat::new(ME.into(), "You".into());
                 chat.last_activity = now;
                 chat.last = messages.last().map(|last| crate::model::LastMessage {
+                    call: last.content.call_status(),
+                    attachment: last.content.attachment_preview(),
                     labelled: last.content.labelled(),
                     from_me: true,
                     sender: last.sender.clone(),
@@ -10064,6 +10332,24 @@ mod tests {
             ("settings", wide),
             ("settings", narrow),
             ("calls", wide),
+            ("channels", wide),
+            ("channel-question", wide),
+            ("communities", wide),
+            ("status", wide),
+            ("status-view", wide),
+            ("status-photo", wide),
+            ("status-video", narrow),
+            ("new-chat-sidebar", wide),
+            ("new-chat-sidebar", narrow),
+            ("whatsapp-lists", wide),
+            ("status-privacy", wide),
+            ("status-privacy-except", wide),
+            ("status-privacy-only", narrow),
+            ("status-compose", wide),
+            ("community-open", wide),
+            ("community-open", narrow),
+            ("new-channel", wide),
+            ("new-community", wide),
             ("calls-info", wide),
             ("calls-info", narrow),
             // The rail beside the list, and alone beside a hidden list.
@@ -10978,6 +11264,8 @@ mod tests {
         for chat in app.chats.iter_mut() {
             if chat.id == group || chat.id == typing {
                 chat.last = Some(crate::model::LastMessage {
+                    call: None,
+                    attachment: None,
                     labelled: false,
                     from_me: false,
                     sender: sender.into(),
@@ -10988,6 +11276,8 @@ mod tests {
                 });
             } else if chat.id == direct {
                 chat.last = Some(crate::model::LastMessage {
+                    call: None,
+                    attachment: None,
                     labelled: false,
                     from_me: false,
                     sender: direct.into(),
@@ -22639,7 +22929,7 @@ mod tests {
     }
 
     #[test]
-    fn the_plus_menu_sends_files_or_creates_a_poll_and_closes() {
+    fn the_plus_menu_opens_each_attachment_tool_and_closes() {
         let click = |app: &mut App, ctx: &egui::Context, pos: egui::Pos2| {
             let press = |pressed| egui::Event::PointerButton {
                 pos,
@@ -22659,15 +22949,26 @@ mod tests {
                 .expect("the plus button is a tab stop");
             (id, ctx.read_response(id).unwrap().rect.center())
         };
-        // Row 0 sends files, row 1 documents, row 2 sends a location, row 3
-        // creates a poll.
-        for row in [0.0, 1.0, 2.0, 3.0] {
+        use crate::backend::Command;
+        use crate::model::{AttachmentMedia, Dialog};
+        for label in [
+            "Document",
+            "Photos and videos",
+            "Camera",
+            "Audio",
+            "Contact",
+            "Send location",
+            "Create poll",
+            "Create event",
+            "New sticker",
+        ] {
             let mut app = app();
             app.settings.show_shortcut_hints = false;
             let chat = app.open_chat.clone().unwrap();
             app.backend.record_demo_commands();
             let ctx = egui::Context::default();
             app.attach(&ctx);
+            ctx.enable_accesskit();
             render(&mut app, &ctx);
             let (id, center) = plus(&ctx);
             click(&mut app, &ctx, center);
@@ -22679,36 +22980,61 @@ mod tests {
                 menu.bottom() <= center.y,
                 "the menu opens above the composer"
             );
-            let item = egui::pos2(
-                menu.center().x,
-                menu.top() + menu.height() * (1.0 + 2.0 * row) / 8.0,
-            );
+            let (_, _, item) = accessible_nodes(&mut app, &ctx, Vec::new())
+                .into_iter()
+                .find(|(name, _, position)| name == label && menu.contains(*position))
+                .unwrap_or_else(|| panic!("missing attachment menu item {label}"));
             click(&mut app, &ctx, item);
             assert!(
                 !app.composer_tools_open,
                 "choosing an entry closes the menu"
             );
             let commands = app.backend.take_demo_commands();
-            let picked = commands.iter().find_map(|command| match command {
-                crate::backend::Command::PickFiles {
-                    chat: id,
-                    documents,
-                } if *id == chat => Some(*documents),
-                _ => None,
-            });
-            if row == 0.0 {
-                assert_eq!(picked, Some(false), "Send files opens the file picker");
-                assert_eq!(app.dialog, None);
-            } else if row == 1.0 {
-                assert_eq!(picked, Some(true), "documents open the file picker");
-                assert_eq!(app.dialog, None);
-            } else if row == 2.0 {
-                assert_eq!(picked, None);
-                assert_eq!(app.dialog, Some(crate::model::Dialog::SendLocation(chat)));
-            } else {
-                assert_eq!(picked, None);
-                assert_eq!(app.dialog, Some(crate::model::Dialog::CreatePoll(chat)));
-            }
+            match label {
+                "Document" => assert!(commands.iter().any(|command| matches!(command, Command::PickFiles { chat: id, documents: true } if *id == chat))),
+                "Photos and videos" | "Audio" => {
+                    let expected = if label == "Audio" { AttachmentMedia::Audio } else { AttachmentMedia::PhotoVideo };
+                    assert!(commands.iter().any(|command| matches!(command, Command::PickMedia { chat: id, kind } if *id == chat && *kind == expected)));
+                }
+                "Camera" => assert!(commands.iter().any(|command| matches!(command, Command::CapturePhoto { chat: id } if *id == chat))),
+                "Contact" => assert_eq!(app.dialog, Some(Dialog::ShareContact(chat))),
+                "Send location" => assert_eq!(app.dialog, Some(Dialog::SendLocation(chat))),
+                "Create poll" => assert_eq!(app.dialog, Some(Dialog::CreatePoll(chat))),
+                "Create event" => assert_eq!(app.dialog, Some(Dialog::CreateChatEvent(chat))),
+                "New sticker" => assert!(commands.iter().any(|command| matches!(command, Command::PickStickerPicture))),
+                _ => unreachable!(),
+            };
+        }
+    }
+
+    #[test]
+    fn status_privacy_and_chat_filter_popups_are_compact() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        app.whatsapp_lists = vec![crate::model::WhatsAppList {
+            id: "demo-list".into(),
+            name: "Work".into(),
+            rule: crate::model::WhatsAppListRule::Members,
+        }];
+        for (page, name) in [
+            (crate::model::Page::Chats, "whatsapp-list-overflow"),
+            (crate::model::Page::Status, "status-options-popup"),
+        ] {
+            app.page = page;
+            render(&mut app, &ctx);
+            let id = egui::Id::new(name);
+            egui::Popup::open_id(&ctx, id);
+            render(&mut app, &ctx);
+            render(&mut app, &ctx);
+            let rect = ctx
+                .memory(|memory| memory.area_rect(id))
+                .expect("popup opens");
+            assert!(
+                (120.0..=255.0).contains(&rect.width()),
+                "{name} uses {rect:?}"
+            );
+            egui::Popup::close_id(&ctx, id);
         }
     }
 
@@ -22869,12 +23195,16 @@ mod tests {
                 Stop::Messages,
                 Stop::Chats,
                 Stop::Calls,
+                Stop::NavStatus,
+                Stop::NavChannels,
+                Stop::NavCommunities,
                 Stop::Starred,
                 Stop::Archived,
                 Stop::Locked,
                 Stop::Settings,
                 Stop::Profile,
                 Stop::NewChat,
+                Stop::ChatMenu,
                 Stop::Sidebar,
                 Stop::Search,
                 Stop::All,
@@ -22986,6 +23316,9 @@ mod tests {
                         Stop::Messages,
                         Stop::Chats,
                         Stop::Calls,
+                        Stop::NavStatus,
+                        Stop::NavChannels,
+                        Stop::NavCommunities,
                         Stop::Starred,
                         Stop::Archived,
                         Stop::Locked,
@@ -26159,9 +26492,7 @@ mod rail_tests {
         }
     }
 
-    /// The list header keeps only New chat and Hide the chat list beside its
-    /// title; the starred messages' header has only Back and its title, and
-    /// the Calls tab's only New call.
+    /// Chats, Starred, and Calls each retain their own header actions.
     #[test]
     fn the_list_header_has_only_its_own_buttons() {
         let in_header = |ctx: &egui::Context| {
@@ -26177,7 +26508,11 @@ mod rail_tests {
         };
         for macos in [false, true] {
             let (_app, ctx) = open("chat", macos);
-            assert_eq!(in_header(&ctx), [Stop::NewChat, Stop::Sidebar], "{macos}");
+            assert_eq!(
+                in_header(&ctx),
+                [Stop::NewChat, Stop::ChatMenu, Stop::Sidebar],
+                "{macos}"
+            );
             let (_app, ctx) = open("starred", macos);
             assert_eq!(in_header(&ctx), [Stop::Back], "{macos}");
             let (_app, ctx) = open("calls", macos);

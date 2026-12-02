@@ -202,17 +202,12 @@ again later.
 The sticker tab works like WhatsApp's: a row of tabs holds **Recent**
 (the clock), **Favorites** (the star), each of your packs, and **+** for
 adding more. ZapFast adds **Received** (the speech bubble) after Favorites.
-<<<<<<< HEAD
-Click a WebP sticker to send it. Animated stickers play on hover.
-Lottie (`.was`) stickers received from WhatsApp also play here; sending
-and favoriting `.was` require native wire-format support and are not offered.
-||||||| ccac2c45
-Click a sticker to send it. Animated stickers play on hover.
-=======
-Click a sticker to send it; the picker stays open for the next one. Animated stickers play on hover.
->>>>>>> origin/main
+Click a WebP sticker to send it. Animated stickers play automatically while
+visible in the focused window. A waveform badge identifies stickers with sound.
+Lottie (`.was`) stickers received from WhatsApp also play here.
 
-**Recent** holds the stickers you sent, not the ones you received.
+**Recent** holds the stickers you sent. Sending the same sticker again moves
+it to the top without adding another copy.
 Right-click one to take it out of Recent here and on your phone. A sticker
 you sent long ago may be gone from WhatsApp's servers: it joins Recent once
 you click it in its chat, which asks your phone for it again.
@@ -296,10 +291,20 @@ ZapFast keeps this choice until you switch it off, send, or clear the draft.
 
 Pictures sent this way become photos, which WhatsApp shows inline but
 compresses: transparency and the file's metadata are lost. To send a picture as
-it is, choose **Send as document** in the plus menu beside the message field
+it is, choose **Document** in the plus menu beside the message field
 instead. The files you select there go as documents with their own name and
 bytes, pictures included, and show as files in the review area until you send
 them.
+
+Use **Photos and videos** or **Audio** to pick those files directly.
+**Camera** stages a photo from the first available camera for review before
+sending. **Contact** lets you choose a saved contact and review whom you
+selected before sharing their name and number. Use **Message** on a contact
+card to open a chat with that person.
+
+Use **Create event** to send a title, start time, and optional description.
+Enter the start in your computer's local time. **New sticker** opens the
+sticker maker from the same menu.
 
 Videos go as playable video messages only when they are MP4. WhatsApp does
 not deliver a video message in another format, and ZapFast does not convert
@@ -311,6 +316,8 @@ Staged attachments stay with their chat, along with their caption and reply,
 when you switch chats or accounts, and come back when you return. Unlike text
 drafts, they are kept only while ZapFast runs. A refused attachment send goes
 back to the chat it was meant for.
+The chat list marks these drafts with an attachment icon and a short type or
+caption on one line.
 
 Pinned chats stay first. Other chats with unsent text or attachments appear
 below the pins once you leave their conversation. Opening a draft, typing,
@@ -366,6 +373,15 @@ offers a retry. If an attachment has expired, ZapFast asks your phone to upload
 it again. A live-location share shows the position this linked device received;
 WhatsApp sends later positions only to the phone. ZapFast marks when newer
 positions are available there, but cannot follow the moving location here.
+
+Chat previews show an icon for each attachment type with its file name or
+caption when there is one. Document cards show their format and size. Open a
+downloaded PDF to read it in ZapFast and move between pages. The local
+preview supports PDFs up to 128 MiB.
+
+New named documents saved in the attachment cache keep their names in
+separate folders. In a custom download folder, a second file with the same
+name gets a numbered suffix.
 
 ## Locations
 
@@ -517,8 +533,11 @@ again to return to the photo. In the viewer, the play button in the header
 plays the clip over the photo with sound, and the photo button beside it goes
 back. Clips over 64 MiB are not downloaded.
 
-An audio sticker has a speaker in its corner. Click it to download the
-sticker's sound to the local cache and play it; click again to stop it.
+An audio sticker starts muted. Click its muted speaker to download the clip
+to the local cache and play it. Click again or leave the chat to stop the sound.
+An animated ring shows while a sticker is sending.
+Sending it from the sticker picker includes its sound when the original sound
+is still available in your account's chat history and can be loaded.
 
 ## Polls
 
@@ -648,7 +667,9 @@ called, voice or video, how long it lasted, or that it was missed, declined, or
 not answered. Calls made here are filed when they end, and so are the phone's:
 the ones it reports as they happen, the calls missed while ZapFast was closed,
 and the call history it sends when the computer is linked. Right-click a call
-in a chat to call back from there.
+in a chat to call back from there. When a call is the latest item in a chat,
+its symbol in the chat list shows the direction or whether it went unanswered
+or ended unsuccessfully.
 
 **Calls** in the rail on the left of the chat list (`Ctrl+Shift+2`, Command
 on macOS) opens the **Calls** tab, laid out as in WhatsApp: the list shows
@@ -660,7 +681,9 @@ took part. Its phone or camera button calls back the same way. The search
 field finds calls by name or number. The chips under it show **All** calls or
 only the **Missed** ones (calls
 to you that nobody answered, group calls included); a search looks among the
-calls the chip shows, and ZapFast remembers the chip for each number. The chat
+calls the chip shows, and ZapFast remembers the chip for each number. The
+Calls badge counts new missed calls. Opening **Calls** clears that badge for
+the account, including after a restart. The chat
 you had open stays beside the list; clicking a row opens that
 person's chat there instead, at the call, with the voice and video buttons in
 its header. With no chat open, the pane beside the list offers **Start call**.
@@ -706,7 +729,10 @@ Someone without a saved contact or profile name shows as their phone number. In
 a group that hides numbers, WhatsApp sends only a masked one such as
 `+233∙∙∙∙∙∙42`, and ZapFast shows that until WhatsApp reveals the whole number.
 
-To find a contact in **New chat**, type part of their name or number. Each
+Click **New chat** to open the contact picker in the left pane. It lists your
+saved contacts alphabetically and offers **Message yourself**, **New group**,
+**Add contact**, and **New community**. To find a contact, type part of their
+name or number. Each
 word you type matches the start of a word in the name, in order: `will shak`
 finds William Shakespeare, and `j d` finds John Doe. A plain part of the name
 also works, such as `liam`. The first match is highlighted; press Enter to open
@@ -736,6 +762,10 @@ settings only let certain contacts add them to groups: when WhatsApp does not
 add someone, ZapFast names them after the group is created, and you can send
 them the group's invite link from its details. **Back** steps back, unchecking everyone returns to the
 contact list, and Escape closes the dialog.
+
+In a supported group's details, choose **Your member tag** to set the tag
+shown to its members. Clear the field and save to remove it. Tags are specific
+to the group.
 
 The search bar finds chats by name, number, or latest message; searches all
 messages stored on this computer; and finds contacts without an existing chat.
@@ -798,7 +828,60 @@ if it is unavailable, try again or block the person on your phone.
 
 The chips under the search bar narrow the list to **Unread**, **Private**
 (one-to-one chats), **Favorites** (in your phone's order), or **Groups**.
-Followed channels have their own **Channels** chip. **Archived**, in the rail
+ZapFast also uses the active chat lists and order supplied by a linked
+WhatsApp account. Open the arrow beside those filters to find more lists or
+choose **New list**. In a chat's context menu, use **Labels** to add it to a
+synced custom list or a local label. The three-dot menu in the Chats header
+offers New group, Starred messages, Select chats, App lock, and Log out.
+**Channels** in the rail or the **Channels** chip opens a dedicated list.
+Search there stays within your channels.
+Use the plus button in **Channels** to create one with a name and optional
+description. Channel posts use a centered column. When an admin publishes a
+reply to a question response, its quote shows the prompt and the follower's
+response above the admin's text or attachment. On a supported question,
+**Respond in WhatsApp** opens the original update in WhatsApp. Send your
+response there.
+
+**Communities** groups your joined chats under their community. Select a group
+to open its conversation beside the list. In a narrow window, use Back to
+return to the community list. Use the plus button to create a community.
+Community groups have an icon in the chat list.
+
+**Status** in the rail shows one row per contact. A contact with an unviewed
+update appears under **Recent updates** and opens at the first unviewed item.
+Select a contact to open their updates in the full-window viewer.
+The progress bar starts again when you reopen an update. The viewer advances
+through that person's updates and returns to the list after the last one.
+Use the arrows or Left and Right to step through that person's updates, and
+Escape to return to the list. Press Enter to send a private text reply or use
+the sticker picker to reply with a sticker. The emoji picker sends a reaction,
+and the heart adds or removes a like. When the author allows reposting, you
+can share a forwarded copy with your synced **Only share with** audience.
+Each row previews the latest update when a thumbnail is available.
+Opening a video or audio update plays it when its download is ready. Use the
+viewer controls to pause or mute video. An image with a separate catalog track
+can be viewed here, and the track can be played in WhatsApp. Web links in
+status text and captions open when clicked. The viewer uses a blurred copy of
+the photo or video preview behind its media. **View channel** and the forwarded card open the source
+channel for a forwarded update. Channels in your list open in ZapFast. Other
+channels open through their WhatsApp link when available.
+View receipts follow your read-receipt
+setting. Updates received on this device and their viewed state survive a restart
+in the encrypted archive, separate from the chat list. Updates expire after
+24 hours, and downloaded media is temporary. Status history the phone sends
+can include updates you have already viewed. Opening the Status page shows
+what this device has received so far.
+
+Choose **Text status** or **Photo or video** to create an update. Text entered
+before choosing media becomes the caption. Open **Status privacy** from the
+three-dot menu to edit who can see future updates. **My contacts** applies
+from the privacy panel. **My contacts except…** and **Only share with…**
+open a picker of saved contacts. Search by name or number, review or remove the selected
+contacts above the list, then click **Save** to sync with WhatsApp.
+Posting from ZapFast uses a synced **Only share with** list. Manage Facebook
+and Instagram Story sharing from WhatsApp on your phone.
+
+**Archived**, in the rail
 on the left above **Settings**, opens the archived chats in the list, and
 shows how many of them are unread. A chip with unread chats shows how many it
 has. Click the active chip again, or **All**, to see every chat. The
@@ -1012,7 +1095,13 @@ source build run through Cargo uses ZapFast's icon too. Starting hidden
 lets you open the first window from the menu-bar menu. On Linux and
 Windows, notifications show the chat picture. On Linux, Windows, and macOS, a
 click on a notification opens the chat at the message it announced. This holds for the 32 most recent tracked notifications on all three platforms;
-older notifications remain in system history without a message click listener.
+Older notifications with inline reply are withdrawn. Other older notifications
+remain in system history without a message click listener.
+On Windows 10 version 1903 and newer, enter a reply in an incoming message
+notification and select **Send** while ZapFast is running, including in the
+system tray. The reply goes to the notified chat on the account that received
+the message. The reply field requires a visible message preview and a writable
+chat on a connected account.
 Reading a chat removes its tracked notifications, including Windows toasts.
 On Windows, while every display is off, ZapFast leaves new-message notifications
 to the phone instead of queuing desktop banners to appear when the display turns on.

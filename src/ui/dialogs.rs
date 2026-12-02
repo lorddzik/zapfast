@@ -15,6 +15,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(dialog) = app.dialog.clone() else {
         return;
     };
+    if app.new_chat_in_sidebar() {
+        return;
+    }
     let palette = app.palette;
     let frame = Frame::new()
         .fill(palette.overlay)
@@ -38,6 +41,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmClearMediaCache(_) => 380.0,
                 Dialog::ConfirmLeaveGroup(_) => 380.0,
                 Dialog::PairWithPhone => 380.0,
+                Dialog::CreateSpace(_)
+                | Dialog::ComposeStatus { .. }
+                | Dialog::NewWhatsAppList
+                | Dialog::MemberTag(_) => {
+                    380.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(180.0))
+                }
+                Dialog::EditStatusPrivacy(_) => {
+                    400.0_f32.min((ui.ctx().content_rect().width() - 56.0).max(1.0))
+                }
                 Dialog::NewContact => 380.0,
                 Dialog::NewChat => 420.0,
                 Dialog::UnlockLockedChats | Dialog::ConfirmLockChat(_) => 380.0,
@@ -66,6 +78,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 Dialog::CreatePoll(_) => 420.0,
                 Dialog::SendLocation(_) => 420.0,
+                Dialog::ShareContact(_) | Dialog::CreateChatEvent(_) => {
+                    380.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(1.0))
+                }
                 Dialog::PollResults { .. }
                 | Dialog::InteractiveList { .. }
                 | Dialog::MessageInfo { .. } => {
@@ -79,6 +94,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             match dialog {
                 Dialog::CreatePoll(chat) => super::polls::create(app, ui, &chat),
                 Dialog::SendLocation(chat) => super::locations::send(app, ui, &chat),
+                Dialog::ShareContact(chat) => super::attachments::share_contact(app, ui, &chat),
+                Dialog::CreateChatEvent(chat) => super::attachments::create_event(app, ui, &chat),
                 Dialog::PollResults { chat, message } => {
                     super::polls::results(app, ui, &chat, &message)
                 }
@@ -88,6 +105,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     button,
                 } => interactive_list(app, ui, &chat, &message, button),
                 Dialog::Labels => super::labels::manager(app, ui, &palette),
+                Dialog::NewWhatsAppList => edit_list_or_tag(app, ui, None),
+                Dialog::MemberTag(chat) => edit_list_or_tag(app, ui, Some(&chat)),
                 Dialog::Shortcuts => shortcuts(app, ui),
                 Dialog::About => about(app, ui),
                 Dialog::ConfirmUnlink => confirm_unlink(app, ui),
@@ -95,6 +114,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmClearMediaCache(id) => confirm_clear_media(app, ui, id),
                 Dialog::ConfirmLeaveGroup(id) => confirm_leave_group(app, ui, &id),
                 Dialog::PairWithPhone => pair_with_phone(app, ui),
+                Dialog::CreateSpace(kind) => create_space(app, ui, kind),
+                Dialog::ComposeStatus { media } => super::status::compose(app, ui, media),
+                Dialog::EditStatusPrivacy(audience) => {
+                    super::status::edit_privacy(app, ui, audience)
+                }
                 Dialog::NewContact => new_contact(app, ui),
                 Dialog::NewChat => new_chat(app, ui),
                 Dialog::UnlockLockedChats => unlock_locked_chats(app, ui),
@@ -155,6 +179,46 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
     }
     if response.should_close() {
+        app.actions.push(Action::CloseDialog);
+    }
+}
+
+fn create_space(app: &mut App, ui: &mut egui::Ui, kind: crate::model::SpaceKind) {
+    use crate::i18n::gettext;
+
+    let locale = app.locale;
+    let palette = app.palette;
+    let label = gettext(locale, kind.create_label());
+    theme::text(ui, label.as_ref(), theme::bold(20.0), palette.text);
+    let ready = app.can_create_space(kind);
+    ui.add_enabled_ui(ready, |ui| {
+        let name = ui.label(gettext(locale, "Name").as_ref());
+        ui.add(
+            egui::TextEdit::singleline(&mut app.space_name)
+                .desired_width(ui.available_width())
+                .char_limit(100),
+        )
+        .labelled_by(name.id);
+        let description = ui.label(gettext(locale, "Description (optional)").as_ref());
+        ui.add(
+            egui::TextEdit::multiline(&mut app.space_description)
+                .desired_width(ui.available_width())
+                .desired_rows(3)
+                .char_limit(512),
+        )
+        .labelled_by(description.id);
+        ui.add_enabled_ui(!app.space_name.trim().is_empty(), |ui| {
+            if theme::soft_button(ui, &palette, Some(Icon::Plus), &label, true).clicked() {
+                app.actions.push(Action::CreateSpace(kind));
+            }
+        });
+    });
+    if app.space_creating == Some(kind) {
+        ui.spinner();
+    } else if !app.is_connected() {
+        ui.label(gettext(locale, "Connect to WhatsApp to continue").as_ref());
+    }
+    if ui.button(gettext(locale, "Close").as_ref()).clicked() {
         app.actions.push(Action::CloseDialog);
     }
 }
@@ -479,16 +543,124 @@ fn confirm_lock_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
     });
 }
 
-fn new_chat(app: &mut App, ui: &mut egui::Ui) {
+fn edit_list_or_tag(app: &mut App, ui: &mut egui::Ui, chat: Option<&str>) {
+    use crate::i18n::gettext;
+    let locale = app.locale;
+    let palette = app.palette;
+    let (heading, label, limit) = if chat.is_some() {
+        (
+            gettext(locale, "Your member tag"),
+            gettext(locale, "Member tag"),
+            crate::model::MEMBER_TAG_LIMIT,
+        )
+    } else {
+        (
+            gettext(locale, "New WhatsApp list"),
+            gettext(locale, "List name"),
+            crate::archive::NAME_LIMIT,
+        )
+    };
+    title(ui, app, &heading);
+    if chat.is_some() {
+        ui.label(gettext(locale, "Leave the tag blank to remove it from this group.").as_ref());
+    }
+    let pending = chat.is_some() && app.member_tag_pending.is_some();
+    let enabled = app.is_connected() && !pending;
+    let draft = if chat.is_some() {
+        &mut app.member_tag_draft
+    } else {
+        &mut app.label_name
+    };
+    let label = ui.label(label.as_ref());
+    let response = ui
+        .add_enabled(
+            enabled,
+            egui::TextEdit::singleline(draft)
+                .char_limit(limit)
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(label.id);
+    if enabled && ui.memory(|memory| memory.focused().is_none()) {
+        response.request_focus();
+    }
+    let text = draft.trim().to_owned();
+    let valid = enabled && (chat.is_some() || !text.is_empty());
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled_ui(valid, |ui| {
+                theme::pill_button(ui, &palette, &gettext(locale, "Save"), true)
+            })
+            .inner
+            .clicked()
+            || (valid
+                && response.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+        {
+            app.actions.push(if let Some(chat) = chat {
+                Action::SetMemberTag {
+                    chat: chat.to_owned(),
+                    tag: text,
+                }
+            } else {
+                Action::CreateWhatsAppList(text)
+            });
+        }
+        if theme::pill_button(ui, &palette, &gettext(locale, "Cancel"), false).clicked() {
+            app.actions.push(Action::CloseDialog);
+        }
+        if pending {
+            ui.spinner();
+        }
+    });
+}
+
+pub(super) fn new_chat(app: &mut App, ui: &mut egui::Ui) {
     // Making a group turns the same dialog into its steps.
     if app.new_group.is_some() {
         super::new_group::show(app, ui);
         return;
     }
     let palette = app.palette;
-    title(ui, app, &crate::i18n::gettext(app.locale, "New chat"));
+    if app.new_chat_in_sidebar() {
+        ui.horizontal(|ui| {
+            if theme::icon_button(
+                ui,
+                Icon::ArrowLeft,
+                18.0,
+                palette.secondary,
+                palette.text,
+                &crate::i18n::gettext(app.locale, "Back to chats"),
+            )
+            .clicked()
+            {
+                app.actions.push(Action::CloseDialog);
+            }
+            theme::text(
+                ui,
+                crate::i18n::gettext(app.locale, "New chat"),
+                theme::bold(18.0),
+                palette.text,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::icon_button(
+                    ui,
+                    Icon::Keyboard,
+                    18.0,
+                    palette.secondary,
+                    palette.text,
+                    &crate::i18n::gettext(app.locale, "Enter a phone number"),
+                )
+                .clicked()
+                {
+                    app.actions.push(Action::ShowDialog(Dialog::NewContact));
+                }
+            });
+        });
+    } else {
+        title(ui, app, &crate::i18n::gettext(app.locale, "New chat"));
+    }
     let width = ui.available_width();
-    let search_hint = crate::i18n::gettext(app.locale, "Search contacts");
+    let search_hint = crate::i18n::gettext(app.locale, "Search by name or number");
     let field = egui::Id::new("new-chat-search");
     // Enter opens the first match the list highlights. It is taken before
     // the field reads the key, so the field does not lose focus first. The
@@ -509,7 +681,7 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
         search.request_focus();
     }
     let needle = crate::util::search_key(app.new_chat_search.trim());
-    let contacts = contact_choices(app, &needle);
+    let contacts = saved_contact_choices(app, &needle);
     let offer_self = app.offers_self(&needle);
     if let Some(contact) = contacts
         .first()
@@ -530,10 +702,14 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
     } else {
         contacts.len() + usize::from(offer_self)
     };
-    let rows = 2 + listed;
+    let rows = 3 + listed;
     let spacing = ui.spacing().item_spacing.y;
     let content_height = rows as f32 * theme::ROW_HEIGHT + (rows - 1) as f32 * spacing;
-    let room = (ui.ctx().content_rect().height() - 280.0).clamp(100.0, 420.0);
+    let room = if app.new_chat_in_sidebar() {
+        ui.available_height().max(1.0)
+    } else {
+        (ui.ctx().content_rect().height() - 280.0).clamp(100.0, 420.0)
+    };
     let list_height = content_height.min(room);
     egui::ScrollArea::vertical()
         .id_salt("new-chat-contacts")
@@ -550,6 +726,21 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
             if super::chats::action_row(app, ui, Icon::Plus, &add_contact).clicked() {
                 app.actions.push(Action::ShowDialog(Dialog::NewContact));
             }
+            if app.is_connected()
+                && super::chats::action_row(
+                    app,
+                    ui,
+                    Icon::Users,
+                    &crate::i18n::gettext(app.locale, "New community"),
+                )
+                .clicked()
+            {
+                app.actions
+                    .push(Action::Open(crate::model::Page::Communities));
+                app.actions.push(Action::ShowDialog(Dialog::CreateSpace(
+                    crate::model::SpaceKind::Community,
+                )));
+            }
             if offer_self {
                 super::chats::self_row(app, ui);
             }
@@ -564,13 +755,53 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
                     palette.secondary,
                 );
             }
+            let mut section = None;
             for (index, contact) in contacts.into_iter().enumerate() {
+                if needle.is_empty() {
+                    let initial = crate::util::search_key(&app.display_name(&contact.id))
+                        .chars()
+                        .next()
+                        .filter(|ch| ch.is_alphabetic())
+                        .unwrap_or('#')
+                        .to_uppercase()
+                        .to_string();
+                    if section.as_ref() != Some(&initial) {
+                        ui.add_space(5.0);
+                        theme::text(ui, &initial, theme::semibold(12.0), palette.secondary);
+                        section = Some(initial);
+                    }
+                }
                 let selected = index == 0 && !needle.is_empty();
                 ui.push_id(&contact.id, |ui| {
                     super::chats::contact_row(app, ui, &contact, selected)
                 });
             }
         });
+}
+
+pub(crate) fn saved_contact_choices(app: &App, needle: &str) -> Vec<crate::model::Contact> {
+    let mut contacts: Vec<_> = app
+        .contacts
+        .values()
+        .filter(|contact| {
+            app.is_saved_contact(&contact.id)
+                && app.me.as_deref() != Some(contact.id.as_str())
+                && !app.chat(&contact.id).is_some_and(|chat| chat.locked)
+                && (crate::util::search_matches(
+                    &crate::util::search_key(&app.display_name(&contact.id)),
+                    needle,
+                ) || crate::model::phone_of(&contact.id)
+                    .is_some_and(|phone| phone.contains(needle)))
+        })
+        .cloned()
+        .collect();
+    contacts.sort_by_cached_key(|contact| {
+        (
+            crate::util::search_key(&app.display_name(&contact.id)),
+            contact.id.clone(),
+        )
+    });
+    contacts
 }
 
 /// The people New chat and New call offer, by name: the contacts and the

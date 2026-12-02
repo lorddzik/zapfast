@@ -16,6 +16,7 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 
 /// Maximum frame width uploaded to the GPU.
 const MAX_WIDTH: u32 = 320;
+const STICKER_TILE_SIDE: u32 = 128;
 /// Maximum frames kept per animation.
 const MAX_FRAMES: usize = 150;
 /// Time an unseen animation remains decoded.
@@ -143,7 +144,24 @@ pub fn frame_with_cache(
     animate: bool,
     scope: egui::Id,
 ) -> Frame {
-    frame_inner(ui, path, rect, animate, scope)
+    frame_inner(ui, path, rect, animate, scope, MAX_WIDTH)
+}
+
+/// A picker tile has its own cache and decodes at thumbnail size.
+pub(crate) fn sticker_tile_frame(
+    ui: &egui::Ui,
+    path: &Path,
+    rect: egui::Rect,
+    animate: bool,
+) -> Frame {
+    frame_inner(
+        ui,
+        path,
+        rect,
+        animate,
+        egui::Id::new("sticker-tiles"),
+        STICKER_TILE_SIDE,
+    )
 }
 
 fn frame_inner(
@@ -152,6 +170,7 @@ fn frame_inner(
     rect: egui::Rect,
     animate: bool,
     scope: egui::Id,
+    max_side: u32,
 ) -> Frame {
     // ScrollArea still lays out clipped rows. They must neither start decoders
     // nor keep the window repainting while their pixels are off screen.
@@ -270,7 +289,7 @@ fn frame_inner(
             if !playing.complete {
                 // Keep showing the poster while the other frames decode.
                 if !playing.upgrading {
-                    match start_decode(ctx, &inbox, path, true) {
+                    match start_decode(ctx, &inbox, path, true, max_side) {
                         Start::Started => playing.upgrading = true,
                         Start::Busy => {
                             ctx.request_repaint_after(Duration::from_millis(150));
@@ -306,7 +325,7 @@ fn frame_inner(
         }
         Some(Entry::Decoding) => Frame::Pending,
         Some(Entry::Failed) => Frame::Unavailable,
-        None => match start_decode(ctx, &inbox, path, animate) {
+        None => match start_decode(ctx, &inbox, path, animate, max_side) {
             Start::Started => {
                 animations
                     .entries
@@ -380,7 +399,13 @@ enum Start {
 
 /// Decodes `path` on a thread, every frame when `all` and otherwise only the
 /// poster, and delivers the result to `inbox`.
-fn start_decode(ctx: &egui::Context, inbox: &Inbox, path: &Path, all: bool) -> Start {
+fn start_decode(
+    ctx: &egui::Context,
+    inbox: &Inbox,
+    path: &Path,
+    all: bool,
+    max_side: u32,
+) -> Start {
     if DECODING.load(std::sync::atomic::Ordering::Acquire) >= MAX_DECODERS {
         return Start::Busy;
     }
@@ -395,9 +420,17 @@ fn start_decode(ctx: &egui::Context, inbox: &Inbox, path: &Path, all: bool) -> S
         .spawn(move || {
             let _slot = slot;
             // Convert decoder panics to failed results.
-            let decoded =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&file, limit)))
-                    .unwrap_or(None);
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if max_side == MAX_WIDTH {
+                    decode(&file, limit)
+                } else if file.extension().is_some_and(|extension| extension == "was") {
+                    crate::lottie::decode_at(&file, limit, max_side as f32)
+                        .map(|frames| Decoded { frames })
+                } else {
+                    decode_webp(&file, limit, max_side)
+                }
+            }))
+            .unwrap_or(None);
             inbox
                 .0
                 .lock()
@@ -517,7 +550,7 @@ fn decode_still(path: &Path) -> Option<Decoded> {
 fn decode_image(path: &Path, extension: &str, limit: usize) -> Option<Decoded> {
     use image::AnimationDecoder;
     if extension != "gif" {
-        return decode_webp(path, limit);
+        return decode_webp(path, limit, MAX_WIDTH);
     }
     let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file);
@@ -537,7 +570,7 @@ fn decode_image(path: &Path, extension: &str, limit: usize) -> Option<Decoded> {
 
 /// Decodes animated WebP with libwebp. It returns complete canvas frames,
 /// unlike the `image` decoder, which did not apply frame disposal correctly.
-fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
+fn decode_webp(path: &Path, limit: usize, max_side: u32) -> Option<Decoded> {
     let bytes = image_source(path)?;
     let announced = webp_moves(&bytes);
     // libwebp allocates its canvas in Decoder::new, so inspect with the
@@ -552,13 +585,14 @@ fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
         let image = image::RgbaImage::from_raw(width, height, frame.data().to_vec())?;
         let delay = (i64::from(frame.timestamp()) - previous).max(20) as u64;
         previous = i64::from(frame.timestamp());
-        let image = if limit == 1 && (width > MAX_WIDTH || height > MAX_WIDTH) {
-            image::DynamicImage::ImageRgba8(image)
-                .thumbnail(MAX_WIDTH, MAX_WIDTH)
-                .to_rgba8()
-        } else {
-            image
-        };
+        let image =
+            if (limit == 1 || max_side < MAX_WIDTH) && (width > max_side || height > max_side) {
+                image::DynamicImage::ImageRgba8(image)
+                    .thumbnail(max_side, max_side)
+                    .to_rgba8()
+            } else {
+                image
+            };
         decoded.push((to_color_image(&image), Duration::from_millis(delay)));
     }
     // A single frame is a still for the static-image path, unless the file
@@ -1094,7 +1128,7 @@ mod tests {
             );
         }
         assert!(decode_still(&png).is_none());
-        assert!(decode_webp(&webp, 1).is_none());
+        assert!(decode_webp(&webp, 1, MAX_WIDTH).is_none());
         let oversized_file = dir.path().join("too-many-bytes.png");
         std::fs::File::create(&oversized_file)
             .unwrap()

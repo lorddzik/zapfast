@@ -2,11 +2,13 @@
 
 pub mod accounts;
 mod attachment_preview;
+mod attachments;
 mod blocking;
 pub mod call;
 pub mod calls;
 mod chat_export;
 pub mod chats;
+mod communities;
 pub mod conversation;
 pub mod dialogs;
 pub(crate) mod focus;
@@ -24,10 +26,12 @@ pub mod message_info;
 pub mod new_group;
 pub(crate) mod overlay;
 pub mod pane;
+mod pdf;
 pub mod picker;
 pub mod polls;
 pub mod rail;
 pub mod settings;
+mod status;
 pub mod update;
 mod voice_bar;
 pub mod widgets;
@@ -38,6 +42,9 @@ use crate::app::App;
 use crate::backend::LinkStatus;
 use crate::model::{Action, Page, SidebarDisplayMode, ToastKind};
 use crate::theme::{self, Icon};
+
+pub(crate) const STATUS_PRIVACY_SEARCH: &str = "status-privacy-search";
+pub(crate) const STATUS_REPLY: &str = "status-reply";
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
@@ -57,16 +64,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         window_chrome(app, ui);
         return;
     }
-    keys::handle(app, ctx);
-    history_buttons(app, ctx);
+    if app.pdf_preview.is_none() {
+        keys::handle(app, ctx);
+        history_buttons(app, ctx);
+    }
     let main_navigation = app.is_linked()
-        && app.chat_view()
+        && (app.chat_view() || app.page == Page::Communities)
         && app.dialog.is_none()
         && !app.show_update
         && app.picker.is_none()
         && app.reaction_target.is_none()
         && app.recording.is_none()
         && app.image_preview.is_none()
+        && app.pdf_preview.is_none()
         && app.picture_edit.is_none()
         && app.sticker_view.is_none()
         && app.emoji_start.is_none()
@@ -122,8 +132,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     image_preview::show_sticker(app, ctx);
     call::show(app, ctx);
     image_editor::show(app, ctx);
+    pdf::show(app, ctx);
     overlay::finish(ctx);
-    drop_target(app, ctx);
+    if app.pdf_preview.is_none() {
+        drop_target(app, ctx);
+    }
     toasts(app, ctx);
     focus_ring(app, ctx);
     announce(app, ctx);
@@ -135,9 +148,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 /// buttons, its rows and the rail beside it lead on to the rest.
 fn list_pane_only(app: &App) -> bool {
     match app.page {
-        Page::Chats => app.current_chat().is_none(),
+        Page::Chats | Page::Communities => {
+            app.new_chat_in_sidebar() || app.current_chat().is_none()
+        }
         Page::Calls => app.current_chat().is_none() || !app.call_picked(),
-        Page::Settings | Page::Wallpaper => false,
+        Page::Settings | Page::Wallpaper | Page::Status => false,
     }
 }
 
@@ -150,6 +165,39 @@ fn announce(app: &mut App, ctx: &egui::Context) {
 /// The chat list, or the open chat or page with the list beside it unless
 /// the window is narrow.
 fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
+    if app.page == Page::Status {
+        if macos_title_strip(app, ui.ctx()) {
+            title_strip(app, ui);
+        }
+        if app.selected_status.is_none() {
+            rail::show(app, ui, false);
+        }
+        let mut frame = central_frame(app);
+        if let Some(background) = status::viewer_background(app) {
+            frame.fill = background;
+        }
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let top = ui.max_rect();
+            caption_drag(
+                ui,
+                egui::Rect::from_min_size(top.min, vec2(top.width(), theme::TOP_BAR_HEIGHT)),
+            );
+            let ctx = ui.ctx();
+            let footprint = theme::caption_footprint(ctx);
+            let lights = if theme::traffic_light_inset(ctx) > 0.0 {
+                title_strip_height(ctx)
+            } else {
+                0.0
+            };
+            let inset = top.top() - ctx.content_rect().top();
+            let reserved = footprint.height.max(lights);
+            if reserved > 0.0 {
+                ui.add_space((reserved + ui.spacing().item_spacing.y - inset).max(0.0));
+            }
+            status::show(app, ui);
+        });
+        return;
+    }
     if list_only {
         chats::full_show(app, ui);
         return;
@@ -160,7 +208,9 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
     // too little room for it and the conversation, the list and the rail
     // step aside while the panel is open. The Calls tab's history needs the
     // full list pane: only the chats collapse into the rail's avatars.
-    let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded || app.page == Page::Calls;
+    let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded
+        || app.new_chat_in_sidebar()
+        || matches!(app.page, Page::Calls | Page::Communities);
     let mut list_width = chats::compact_width(ui.ctx());
     if full_list {
         list_width += app.settings.sidebar_width;
@@ -198,6 +248,9 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                     calls::show(app, ui);
                 }
                 Page::Wallpaper => settings::wallpaper_show(app, ui),
+                Page::Communities if app.current_chat().is_some() => conversation::show(app, ui),
+                Page::Communities => communities::empty_detail(app, ui),
+                Page::Status => unreachable!("handled before chat layout"),
             }
         });
     if let Some(region) = search_overlay {
@@ -319,8 +372,8 @@ pub(crate) fn narrow(ctx: &egui::Context) -> bool {
 
 fn central_background(app: &App) -> egui::Color32 {
     // The Calls tab shows the open chat beside its history, or its own pane.
-    let conversation =
-        app.page == Page::Chats || (app.page == Page::Calls && app.current_chat().is_some());
+    let conversation = app.page == Page::Chats
+        || (matches!(app.page, Page::Calls | Page::Communities) && app.current_chat().is_some());
     if conversation && app.palette.vibrant() {
         // The conversation paints its own translucent background.
         egui::Color32::TRANSPARENT

@@ -38,6 +38,7 @@ const PERMISSIONS_STOP: u8 = 11;
 const ADD_MEMBERS_STOP: u8 = 12;
 const COPY_LINK_STOP: u8 = 13;
 const RESET_LINK_STOP: u8 = 14;
+const MEMBER_TAG_STOP: u8 = 15;
 const TAB_STOP: u8 = 20;
 const LEAVE_STOP: u8 = 30;
 const RETRY_STOP: u8 = 31;
@@ -941,6 +942,13 @@ fn members(app: &mut App, ui: &mut egui::Ui, shown: &Shown, window: f32, photo: 
         palette.secondary,
     );
     ui.add_space(4.0);
+    if app.chat(id).is_some_and(|chat| chat.can_send()) && app.is_connected() {
+        let label = crate::i18n::gettext(app.locale, "Your member tag");
+        if nav_row(app, ui, Icon::Tag, &label, MEMBER_TAG_STOP).clicked() {
+            app.actions
+                .push(Action::ShowDialog(Dialog::MemberTag(id.to_owned())));
+        }
+    }
     if shown.can_add {
         let label = crate::i18n::gettext(app.locale, "Add members");
         let response = nav_row(app, ui, Icon::UserPlus, &label, ADD_MEMBERS_STOP);
@@ -977,6 +985,9 @@ fn members(app: &mut App, ui: &mut egui::Ui, shown: &Shown, window: f32, photo: 
         .auto_shrink([false, true])
         .show_rows(ui, row_height, members.len(), |ui, range| {
             for (member, name) in &members[range] {
+                let member_tag = app.chat(id).and_then(|group| group.member_tags.get(member));
+                let label = member_tag.map(|tag| format!("{name} · {tag}"));
+                let name = label.as_deref().unwrap_or(name);
                 let (rect, response) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), row_height),
                     egui::Sense::click(),

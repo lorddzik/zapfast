@@ -227,6 +227,19 @@ pub fn copy_stamp(unix_seconds: i64) -> String {
         .unwrap_or_default()
 }
 
+/// The full local date and time of a chat event.
+pub fn event_time(locale: Locale, unix_seconds: i64) -> String {
+    zoned(unix_seconds)
+        .map(|when| {
+            format!(
+                "{} · {}",
+                long_date(locale, when.date()),
+                hour_minute(&when)
+            )
+        })
+        .unwrap_or_default()
+}
+
 /// Chat-row timestamp: time today, weekday this week, or date.
 pub fn chat_stamp(locale: Locale, unix_seconds: i64) -> String {
     let Some(when) = zoned(unix_seconds) else {

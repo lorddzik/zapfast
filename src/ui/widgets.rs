@@ -305,6 +305,75 @@ pub fn file_image(ui: &Ui, path: &Path) -> egui::Image<'static> {
     egui::Image::new(uri)
 }
 
+/// The people picked so far, each a chip that lets them go when clicked.
+pub(super) fn contact_chips(
+    app: &mut crate::app::App,
+    ui: &mut Ui,
+    members: &[String],
+    mut remove: impl FnMut(&mut crate::app::App, &str),
+) {
+    let palette = app.palette;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for id in members {
+            let name = app.display_name(id);
+            let picture = app.avatar(id);
+            let label = crate::i18n::gettext(app.locale, "Remove {name}").replace("{name}", &name);
+            let line = line(
+                ui,
+                &name,
+                theme::medium(13.0),
+                palette.text,
+                (ui.max_rect().width() - 60.0).clamp(1.0, 140.0),
+                1,
+            );
+            let avatar = 22.0;
+            let size = vec2(4.0 + avatar + 6.0 + line.size().x + 6.0 + 12.0 + 8.0, 30.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let response = ui.interact(
+                rect,
+                ui.make_persistent_id(("contact-chip", id)),
+                Sense::click(),
+            );
+            theme::reveal_focus(&response);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label)
+            });
+            theme::focus_outline(ui, response.id, rect, 15.0);
+            if ui.is_rect_visible(rect) {
+                let fill = if response.hovered() || response.has_focus() {
+                    palette.surface_hover
+                } else {
+                    palette.surface
+                };
+                ui.painter().rect_filled(rect, CornerRadius::same(15), fill);
+                let face = Rect::from_center_size(
+                    pos2(rect.left() + 4.0 + avatar / 2.0, rect.center().y),
+                    egui::Vec2::splat(avatar),
+                );
+                paint_avatar(ui, &palette, face, &name, id, picture.as_deref());
+                line.paint(
+                    ui,
+                    pos2(face.right() + 6.0, rect.center().y - line.size().y / 2.0),
+                    palette.text,
+                );
+                let cross = Rect::from_center_size(
+                    pos2(rect.right() - 8.0 - 6.0, rect.center().y),
+                    egui::Vec2::splat(12.0),
+                );
+                theme::paint_icon(ui, Icon::X, cross, 12.0, palette.secondary);
+            }
+            if response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(&label)
+                .clicked()
+            {
+                remove(app, id);
+            }
+        }
+    });
+}
+
 /// Round profile picture, or id-colored initials when no picture is available.
 pub fn avatar(
     ui: &mut Ui,

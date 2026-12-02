@@ -92,6 +92,14 @@ pub(crate) fn without_push_marker(name: &str) -> &str {
 
 /// The name of the message list: "Messages with Ahmed" in a one-to-one chat,
 /// "Messages in Family" in a group, so the reader knows whose messages follow.
+pub fn unread_destination(locale: Locale, label: &str, count: u32) -> String {
+    let count = count.to_string();
+    fill(
+        &gettext(locale, "{name}, unread: {count}"),
+        &[("name", label), ("count", &count)],
+    )
+}
+
 pub fn messages_list_label(locale: Locale, title: &str, group: bool) -> String {
     let template = if group {
         gettext(locale, "Messages in {name}")
@@ -245,6 +253,23 @@ pub fn content_description(locale: Locale, content: &Content, text: &str) -> Str
             gettext(locale, "Contact").into_owned(),
             display_name.clone(),
         ]),
+        Content::Event {
+            name,
+            description,
+            starts_at,
+            canceled,
+            ..
+        } => {
+            let status = if *canceled { "Event canceled" } else { "Event" };
+            join(vec![
+                gettext(locale, status).into_owned(),
+                name.clone(),
+                starts_at
+                    .map(|timestamp| crate::util::event_time(locale, timestamp))
+                    .unwrap_or_default(),
+                description.clone().unwrap_or_default(),
+            ])
+        }
         Content::Poll {
             question, options, ..
         } => fill(

@@ -37,6 +37,9 @@ pub enum Stop {
     /// list is hidden, and keeps Hide the chat list's place in the order.
     Chats,
     Calls,
+    NavStatus,
+    NavChannels,
+    NavCommunities,
     Starred,
     Archived,
     Locked,
@@ -44,6 +47,8 @@ pub enum Stop {
     Profile,
     Back,
     NewChat,
+    ChatMenu,
+    CommunityList(usize),
     Sidebar,
     Search,
     /// The first chip, All, on the chat list and on the Calls page.
@@ -55,6 +60,8 @@ pub enum Stop {
     Favorites,
     Groups,
     Channels,
+    WhatsAppList(usize),
+    MoreFilters,
     /// One chip in the label row, by its position among the labels.
     Label(u8),
     ManageLabels,

@@ -162,6 +162,93 @@ pub struct SendTurn {
 
 #[derive(Debug)]
 pub enum Command {
+    LoadCommunities,
+    CreateSpace {
+        kind: crate::model::SpaceKind,
+        name: String,
+        description: String,
+    },
+    SpaceCreated {
+        session: u64,
+        kind: crate::model::SpaceKind,
+        result: Result<(ChatId, String, bool), &'static str>,
+    },
+    CommunitiesListed {
+        generation: u64,
+        snapshot: Option<Vec<crate::model::Community>>,
+    },
+    OpenChannel(ChatId),
+    OpenChannelQuestion {
+        chat: ChatId,
+        message: String,
+    },
+    ChannelPosts {
+        chat: ChatId,
+        session: u64,
+        result: Option<Vec<whatsapp_rust::NewsletterMessage>>,
+    },
+    FollowedChannels {
+        generation: u64,
+        names: Vec<(ChatId, String)>,
+    },
+    ChannelReacted {
+        chat: ChatId,
+        id: String,
+        emoji: String,
+        session: u64,
+        result: bool,
+    },
+    OpenStatus(crate::model::StatusKey, bool),
+    OpenStatusChannel(crate::model::StatusKey),
+    StatusChannelResolved {
+        key: crate::model::StatusKey,
+        session: u64,
+        result: Result<String, &'static str>,
+    },
+    LoadStatuses,
+    SaveStatusPrivacy {
+        baseline: crate::model::StatusPrivacy,
+        audience: crate::model::StatusAudience,
+        members: Vec<ChatId>,
+    },
+    StatusPrivacySaved {
+        session: u64,
+        result: Result<(), &'static str>,
+    },
+    DownloadStatus(crate::model::StatusKey),
+    StatusDownloaded {
+        key: crate::model::StatusKey,
+        session: u64,
+        result: Result<PathBuf, String>,
+        thumbnail: Option<Vec<u8>>,
+    },
+    ReplyStatus(crate::model::StatusKey, crate::model::StatusReply),
+    ReactStatus(crate::model::StatusKey, String),
+    RepostStatus(crate::model::StatusKey),
+    StatusReactionSent {
+        key: crate::model::StatusKey,
+        session: u64,
+        result: Result<String, &'static str>,
+    },
+    PostStatus {
+        text: String,
+        media: bool,
+    },
+    StatusSent {
+        session: u64,
+        result: Result<(), &'static str>,
+    },
+    StatusReplied {
+        session: u64,
+        chat: ChatId,
+        id: String,
+        raw: Box<whatsapp_rust::prelude::wa::Message>,
+    },
+    StatusPosted {
+        session: u64,
+        id: String,
+        raw: Box<whatsapp_rust::prelude::wa::Message>,
+    },
     FetchBlocklist,
     SetBlocked {
         chat: ChatId,
@@ -219,6 +306,10 @@ pub enum Command {
         mentions: Vec<String>,
         /// A preview built here for the first link in `text`.
         preview: Option<crate::model::ComposedPreview>,
+    },
+    ReplyNotification {
+        chat: ChatId,
+        text: String,
     },
     /// Reads the page behind a link in the composer; answered by
     /// [`Event::LinkPreview`]. A newer request replaces an unfinished one.
@@ -466,6 +557,33 @@ pub enum Command {
         chat: ChatId,
         documents: bool,
     },
+    PickMedia {
+        chat: ChatId,
+        kind: crate::model::AttachmentMedia,
+    },
+    CapturePhoto {
+        chat: ChatId,
+    },
+    PhotoCaptured {
+        chat: ChatId,
+        generation: u64,
+        result: Result<crate::model::DecodedImage, String>,
+    },
+    ShareContact {
+        chat: ChatId,
+        contact: ChatId,
+    },
+    CreateChatEvent {
+        chat: ChatId,
+        name: String,
+        description: String,
+        starts_at: i64,
+    },
+    ChatEventSent {
+        chat: ChatId,
+        generation: u64,
+        result: Result<(Box<Message>, Vec<u8>), String>,
+    },
     /// Sends files with the caption on the first.
     SendFiles {
         chat: ChatId,
@@ -559,6 +677,32 @@ pub enum Command {
     RefreshCallDevices,
     /// Reads the account's call entries for the Calls page.
     LoadCallLog,
+    ChatListsSynced {
+        session: u64,
+        complete: bool,
+    },
+    CreateWhatsAppList(String),
+    SetWhatsAppListMembership {
+        chat: ChatId,
+        list: String,
+        member: bool,
+    },
+    SetMemberTag {
+        chat: ChatId,
+        tag: String,
+    },
+    GroupMemberTags {
+        chat: ChatId,
+        leave_generation: u64,
+        entries: Vec<(ChatId, String, i64)>,
+    },
+    MemberTagSent {
+        session: u64,
+        chat: ChatId,
+        tag: String,
+        at: i64,
+        success: bool,
+    },
     /// Sends a played receipt for a voice message.
     MarkPlayed {
         chat: ChatId,
@@ -1200,6 +1344,42 @@ pub enum Command {
 
 #[derive(Debug)]
 pub enum Event {
+    CapturedPhoto {
+        chat: ChatId,
+        result: Result<crate::model::DecodedImage, String>,
+    },
+    ChatEventCreated {
+        chat: ChatId,
+        error: Option<String>,
+    },
+    Communities(Vec<crate::model::Community>),
+    ChannelReactions {
+        chat: ChatId,
+        entries: Vec<(String, Vec<crate::model::ChannelReaction>)>,
+    },
+    ChannelQuestionLink {
+        chat: ChatId,
+        result: Result<String, &'static str>,
+    },
+    Statuses(Vec<crate::model::StatusPost>),
+    StatusChannelLink {
+        key: crate::model::StatusKey,
+        result: Result<String, &'static str>,
+    },
+    StatusReacted {
+        key: crate::model::StatusKey,
+        result: Result<String, &'static str>,
+    },
+    SpaceCreated {
+        kind: crate::model::SpaceKind,
+        result: Result<ChatId, &'static str>,
+    },
+    StatusAudience {
+        can_post: bool,
+        privacy: Option<crate::model::StatusPrivacy>,
+    },
+    StatusSent(Result<(), &'static str>),
+    StatusPrivacySaved(Result<(), &'static str>),
     Blocklist {
         state: crate::blocking::Blocklist,
         error: Option<crate::blocking::Failure>,
@@ -1435,6 +1615,7 @@ pub enum Event {
         recent: Vec<PathBuf>,
         received: Vec<PathBuf>,
         emojis: std::collections::HashMap<PathBuf, Vec<String>>,
+        audio: std::collections::HashSet<PathBuf>,
     },
     Media {
         card: Option<usize>,
@@ -1581,6 +1762,12 @@ pub enum Event {
     CallDevices(Box<crate::calls::DeviceList>),
     /// The account's call entries, newest first, for the Calls page.
     CallLog(Vec<Message>),
+    WhatsAppLists(Vec<crate::model::WhatsAppList>),
+    WhatsAppListCreated,
+    MemberTagSaved {
+        chat: ChatId,
+        success: bool,
+    },
     /// One video frame for the call screen: our own preview, the peer's picture, or both.
     CallVideo {
         local: Option<Arc<egui::ColorImage>>,

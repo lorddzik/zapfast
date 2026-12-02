@@ -447,6 +447,13 @@ fn composer_link(text: &str) -> Option<String> {
     crate::safety::first_link(text).filter(|url| crate::safety::preview_url(url).is_some())
 }
 
+struct StatusTimer {
+    duration: Duration,
+    elapsed: Duration,
+    last_tick: Option<Instant>,
+    paused: bool,
+}
+
 pub struct App {
     pub dirs: AppDirs,
     pub settings: Settings,
@@ -573,6 +580,8 @@ pub struct App {
     pub chat_lock_confirm: String,
     pub chat_lock_error: bool,
     pub new_chat_search: String,
+    pub new_chat_sidebar: bool,
+    pub selected_chats: Option<HashSet<ChatId>>,
     /// Last answer from the slow code verifier, keyed by what was checked.
     chat_lock_check: std::cell::RefCell<Option<(String, Option<String>, bool)>>,
     /// Receipts of the message whose "Message info" is open.
@@ -675,6 +684,7 @@ pub struct App {
     pauses_media: bool,
     /// Image currently shown in the native preview.
     pub image_preview: Option<PreviewState>,
+    pub pdf_preview: Option<crate::pdf::Preview>,
     /// The motion photo whose clip plays over it: its chat and message.
     pub motion_playing: Option<(ChatId, String)>,
     /// Sticker currently shown large.
@@ -748,6 +758,19 @@ pub struct App {
     pub scroll_route: ScrollRoute,
 
     pub page: Page,
+    pub selected_status: Option<crate::model::StatusKey>,
+    status_autoplay: bool,
+    status_timer: Option<StatusTimer>,
+    status_media_finished: bool,
+    pub(crate) status_channel_pending: bool,
+    pub(crate) status_backdrop: Option<egui::TextureHandle>,
+    status_playback_settings: Option<(f32, f32, bool)>,
+    pub status_reply: String,
+    pub status_draft: String,
+    pub status_privacy_open: bool,
+    pub status_privacy_edit: Option<crate::model::StatusPrivacy>,
+    pub status_privacy_members: HashSet<ChatId>,
+    pub status_privacy_search: String,
     pub dialog: Option<Dialog>,
     /// Places visited in this window, for the mouse's back and forward
     /// buttons. Cleared when the account on screen changes.
@@ -773,6 +796,7 @@ pub struct App {
     pub open_list_menu: Option<(ChatId, String)>,
     /// Name typed in the label manager.
     pub label_name: String,
+    pub member_tag_draft: String,
     /// Colour the manager will use for the next label.
     pub label_color: String,
     /// Label being renamed, with the name being typed.
@@ -971,6 +995,7 @@ pub struct App {
     control_commands: Option<std::sync::Arc<std::sync::Mutex<Vec<ControlCommand>>>>,
     /// Chats and messages from clicked notifications.
     notification_opens: std::sync::Arc<std::sync::Mutex<Vec<crate::notify::NotificationTarget>>>,
+    notification_replies: crate::notify::ReplyQueue,
     notifications: crate::notify::Notifications,
     /// Unread count on the taskbar icon, where the desktop reads it. `None`
     /// for demo and test runs, which must not touch the real taskbar.
@@ -1630,6 +1655,8 @@ impl App {
             chat_lock_confirm: String::new(),
             chat_lock_error: false,
             new_chat_search: String::new(),
+            new_chat_sidebar: false,
+            selected_chats: None,
             chat_lock_check: Default::default(),
             message_receipts: None,
             receipts_watch: None,
@@ -1677,6 +1704,7 @@ impl App {
             media_hold: None,
             pauses_media: false,
             image_preview: None,
+            pdf_preview: None,
             motion_playing: None,
             sticker_view: None,
             viewer_media: Vec::new(),
@@ -1708,6 +1736,19 @@ impl App {
             scrolling: fastframe_scroll::Scrolling::default(),
             scroll_route: ScrollRoute::default(),
             page: Page::Chats,
+            selected_status: None,
+            status_autoplay: false,
+            status_timer: None,
+            status_media_finished: false,
+            status_channel_pending: false,
+            status_backdrop: None,
+            status_playback_settings: None,
+            status_reply: String::new(),
+            status_draft: String::new(),
+            status_privacy_open: false,
+            status_privacy_edit: None,
+            status_privacy_members: HashSet::new(),
+            status_privacy_search: String::new(),
             dialog: None,
             nav_history: History::default(),
             forward_search: String::new(),
@@ -1721,6 +1762,7 @@ impl App {
             #[cfg(any(test, feature = "demo"))]
             open_list_menu: None,
             label_name: String::new(),
+            member_tag_draft: String::new(),
             label_color: crate::archive::DEFAULT_COLOR.to_owned(),
             label_editing: None,
             label_filter: None,
@@ -1807,6 +1849,7 @@ impl App {
             reopen: false,
             control_commands: None,
             notification_opens: Default::default(),
+            notification_replies: Default::default(),
             notifications: Default::default(),
             badge: None,
             app_lock,
@@ -1988,6 +2031,16 @@ impl App {
 
     /// Drops App-owned pointers into the previous account's chats and media.
     fn clear_account_ui(&mut self) {
+        self.pdf_preview = None;
+        self.close_status();
+        self.status_draft.clear();
+        self.status_privacy_open = false;
+        self.status_privacy_edit = None;
+        self.status_privacy_members.clear();
+        self.status_privacy_search.clear();
+        self.selected_chats = None;
+        self.new_chat_sidebar = false;
+        self.member_tag_draft.clear();
         self.invalidate_composer_undo();
         self.gif_request = self.gif_request.wrapping_add(1);
         self.gif_query.clear();
@@ -2522,6 +2575,42 @@ impl App {
         }
     }
 
+    fn handle_notification_replies(&mut self) {
+        let replies = std::mem::take(
+            &mut *self
+                .notification_replies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        for crate::notify::NotificationReply { target, text } in replies {
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let account = self
+                .accounts
+                .iter()
+                .find(|account| account.id == target.account);
+            if let Some(account) = account
+                && !self.app_lock.is_locked()
+                && self.settings.notification_content
+                && notification_reply_allowed(account, &target.chat)
+            {
+                account.backend.send(Command::ReplyNotification {
+                    chat: target.chat,
+                    text: text.to_owned(),
+                });
+            } else {
+                self.toast(crate::i18n::gettext(
+                    self.locale,
+                    "Couldn't send notification reply",
+                ));
+                self.actions.push(Action::ShowWindow);
+                self.waker.wake();
+            }
+        }
+    }
+
     fn clear_chat_notifications(&mut self, chat: &str) {
         let account = self.account().id.clone();
         self.notifications.clear(&account, chat);
@@ -2600,6 +2689,20 @@ impl App {
             .or_else(|| self.cached_avatar(&sender));
         let waker = self.waker.clone();
         let sound = notification_sound(&self.settings, chat_sound, is_group, for_us);
+        let reply = if cfg!(any(target_os = "windows", test))
+            && notification_reply_allowed(self.account(), chat_id)
+        {
+            Some(crate::notify::ReplyOffer {
+                #[cfg(target_os = "windows")]
+                replies: std::sync::Arc::clone(&self.notification_replies),
+                #[cfg(target_os = "windows")]
+                placeholder: crate::i18n::gettext(self.locale, "Type a reply").into_owned(),
+                #[cfg(target_os = "windows")]
+                send: crate::i18n::gettext(self.locale, "Send").into_owned(),
+            })
+        } else {
+            None
+        };
         self.notifications.show(
             title,
             body,
@@ -2611,6 +2714,7 @@ impl App {
                 message: Some(message.id.clone()),
             },
             std::sync::Arc::clone(&self.notification_opens),
+            reply,
             move || waker.wake(),
             limited,
         );
@@ -2646,6 +2750,7 @@ impl App {
                 message: Some(message.to_owned()),
             },
             std::sync::Arc::clone(&self.notification_opens),
+            None,
             move || waker.wake(),
             limited,
         );
@@ -2907,8 +3012,233 @@ impl App {
 
     /// Whether the main pane can show the open chat: on the chat list's
     /// page, and on the Calls tab beside its history.
+    pub fn unseen_statuses(&self) -> u32 {
+        self.statuses
+            .iter()
+            .filter(|post| !post.seen && !post.own)
+            .map(|post| &post.key.sender)
+            .collect::<HashSet<_>>()
+            .len() as u32
+    }
+
+    pub fn new_chat_in_sidebar(&self) -> bool {
+        self.new_chat_sidebar && self.page == Page::Chats && self.dialog == Some(Dialog::NewChat)
+    }
+
+    pub fn status_sequence(&self, key: &crate::model::StatusKey) -> Vec<&crate::model::StatusPost> {
+        let own = self
+            .statuses
+            .iter()
+            .any(|post| post.key == *key && post.own);
+        let mut posts: Vec<_> = self
+            .statuses
+            .iter()
+            .filter(|post| {
+                if own {
+                    post.own
+                } else {
+                    !post.own && post.key.sender == key.sender
+                }
+            })
+            .collect();
+        posts.sort_by(|a, b| {
+            a.timestamp
+                .cmp(&b.timestamp)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        posts
+    }
+
+    fn mark_calls_seen(&mut self) {
+        let seen = self
+            .call_log
+            .iter()
+            .map(|row| row.timestamp)
+            .max()
+            .unwrap_or_default();
+        let account = self.account_mut();
+        if seen > account.settings.calls_seen_through {
+            account.settings.calls_seen_through = seen;
+            account.mark_settings_dirty();
+        }
+    }
+
+    pub fn unseen_calls(&self) -> u32 {
+        if self.page == Page::Calls {
+            return 0;
+        }
+        self.call_log
+            .iter()
+            .filter(|row| {
+                row.timestamp > self.account().settings.calls_seen_through
+                    && !row.from_me
+                    && matches!(
+                        row.content,
+                        Content::Call {
+                            status: crate::model::CallStatus::Missed,
+                            ..
+                        }
+                    )
+                    && !self.chat(&row.chat).is_some_and(|chat| chat.locked)
+            })
+            .count() as u32
+    }
+
+    pub fn unread_communities(&self) -> u32 {
+        self.chats
+            .iter()
+            .filter(|chat| {
+                chat.looks_unread()
+                    && !chat.locked
+                    && !chat.archived
+                    && !chat.left
+                    && self.community_group(&chat.id).is_some()
+            })
+            .count() as u32
+    }
+
+    pub fn community_group(&self, chat: &str) -> Option<crate::model::CommunityGroupKind> {
+        self.communities
+            .iter()
+            .filter(|community| !self.chat(&community.id).is_some_and(|row| row.locked))
+            .flat_map(|community| &community.groups)
+            .find(|group| group.id == chat)
+            .map(|group| group.kind)
+            .or_else(|| {
+                self.communities
+                    .iter()
+                    .any(|community| community.id == chat)
+                    .then_some(crate::model::CommunityGroupKind::Group)
+            })
+    }
+
+    fn stop_conversation_playback(&mut self) {
+        self.player.stop();
+        self.video.stop();
+        self.voice_wanted = None;
+        self.video_wanted = None;
+        self.motion_playing = None;
+    }
+
+    fn close_status(&mut self) {
+        self.selected_status = None;
+        self.status_autoplay = false;
+        self.status_timer = None;
+        self.status_media_finished = false;
+        self.status_channel_pending = false;
+        self.status_backdrop = None;
+        self.status_reply.clear();
+        if self
+            .player
+            .current()
+            .is_some_and(|id| id.starts_with("status:"))
+        {
+            self.player.stop();
+        }
+        if self
+            .video
+            .message()
+            .is_some_and(|id| id.starts_with("status:"))
+        {
+            self.video.stop();
+        }
+        if let Some((voice_speed, video_speed, video_muted)) = self.status_playback_settings.take()
+        {
+            self.player.set_speed(voice_speed);
+            self.video.set_speed(video_speed);
+            self.video.set_expanded(false);
+            if self.video.muted() != video_muted {
+                self.video.toggle_mute();
+            }
+        }
+    }
+
+    pub(crate) fn status_timing(&self) -> Option<(f32, bool)> {
+        self.status_timer.as_ref().map(|timer| {
+            (
+                (timer.elapsed.as_secs_f32() / timer.duration.as_secs_f32()).min(1.0),
+                !timer.paused,
+            )
+        })
+    }
+
+    pub(crate) fn status_posting(&self) -> bool {
+        self.status_send.is_some()
+    }
+
+    fn step_status(&mut self, step: isize, close_at_end: bool, ctx: &egui::Context) {
+        let Some(key) = &self.selected_status else {
+            return;
+        };
+        let posts = self.status_sequence(key);
+        let next = posts
+            .iter()
+            .position(|post| post.key == *key)
+            .and_then(|index| index.checked_add_signed(step))
+            .and_then(|index| posts.get(index));
+        if let Some(post) = next {
+            self.apply(Action::OpenStatus(post.key.clone()), ctx);
+        } else if close_at_end {
+            self.close_status();
+        }
+    }
+
+    fn play_status(&mut self, key: &crate::model::StatusKey) {
+        let Some(post) = self
+            .statuses
+            .iter()
+            .find(|post| &post.key == key && post.playable())
+        else {
+            return;
+        };
+        let Some(path) = post
+            .content
+            .media()
+            .and_then(|media| media.path.clone())
+            .filter(|path| path.is_file())
+        else {
+            return;
+        };
+        let id = post.player_id();
+        let video = matches!(post.content, Content::Video { .. });
+        self.status_autoplay = false;
+        self.status_media_finished = false;
+        if self.status_playback_settings.is_none() {
+            self.status_playback_settings =
+                Some((self.player.speed(), self.video.speed(), self.video.muted()));
+            if self.video.muted() {
+                self.video.toggle_mute();
+            }
+        }
+        if video {
+            self.player.stop();
+            self.video.set_speed(1.0);
+            self.video.set_expanded(true);
+            self.video.toggle(&id, &path);
+        } else {
+            self.video.stop();
+            self.voice_chat = None;
+            self.voice_clip_chat = None;
+            self.player.set_speed(1.0);
+            if let Err(error) = self.player.toggle(&id, &path) {
+                self.toast_error(error);
+            }
+        }
+    }
+
     pub fn chat_view(&self) -> bool {
         matches!(self.page, Page::Chats | Page::Calls)
+            || (self.page == Page::Communities && self.current_chat().is_some())
+    }
+
+    pub(crate) fn can_create_space(&self, kind: crate::model::SpaceKind) -> bool {
+        use crate::model::SpaceKind;
+        self.is_connected()
+            && self.space_creating.is_none()
+            && match kind {
+                SpaceKind::Channel => self.channels_view(),
+                SpaceKind::Community => self.page == Page::Communities,
+            }
     }
 
     /// Whether the open chat is the one picked from the Calls tab's history.
@@ -2923,6 +3253,10 @@ impl App {
             .as_deref()
             .and_then(|id| self.chat(id))
             .filter(|chat| !chat.locked || self.locked_folder_open())
+            .filter(|chat| {
+                self.page != Page::Communities
+                    || (!chat.left && !chat.locked && self.community_group(&chat.id).is_some())
+            })
     }
 
     /// The label with this id, when it still exists.
@@ -2932,6 +3266,17 @@ impl App {
 
     /// Whether a chat wears a label id.
     pub fn chat_wears(&self, chat: &Chat, label: &str) -> bool {
+        use crate::model::WhatsAppListRule;
+        match self
+            .whatsapp_lists
+            .iter()
+            .find(|list| list.id == label)
+            .map(|list| list.rule)
+        {
+            Some(WhatsAppListRule::Filter(filter)) => return filter.matches(chat),
+            Some(WhatsAppListRule::Communities) => return self.community_group(&chat.id).is_some(),
+            Some(WhatsAppListRule::Members) | None => {}
+        }
         chat.labels.iter().any(|worn| worn == label)
     }
 
@@ -2951,7 +3296,12 @@ impl App {
     /// Drops filters, edits and chat labels that point at labels which are
     /// gone, so a deleted label leaves the list before the chats reload.
     fn prune_labels(&mut self) {
-        let known: Vec<String> = self.labels.iter().map(|label| label.id.clone()).collect();
+        let known: Vec<String> = self
+            .labels
+            .iter()
+            .map(|label| label.id.clone())
+            .chain(self.whatsapp_lists.iter().map(|list| list.id.clone()))
+            .collect();
         for chat in &mut self.chats {
             chat.labels.retain(|id| known.contains(id));
         }
@@ -3415,11 +3765,29 @@ impl App {
             && !self.has_draft(&chat.id)
     }
 
+    pub(crate) fn community_chats<'a>(
+        &'a self,
+        community: &'a crate::model::Community,
+    ) -> impl Iterator<Item = &'a Chat> {
+        community.groups.iter().filter_map(|group| {
+            self.chat(&group.id)
+                .filter(|chat| !chat.locked && !chat.left)
+        })
+    }
+
     /// Visible chats filtered by search, archive state, and the chat filter,
     /// with pins first, then parked drafts. The Favorites chip retains the
     /// phone's order below pins instead of promoting drafts.
     /// Locked chats only appear inside the locked folder.
     pub fn visible_chats(&self) -> Vec<&Chat> {
+        if self.page == Page::Communities {
+            return self
+                .communities
+                .iter()
+                .filter(|community| !self.chat(&community.id).is_some_and(|chat| chat.locked))
+                .flat_map(|community| self.community_chats(community))
+                .collect();
+        }
         let needle = crate::util::search_key(self.search.trim());
         let locked = self.locked_folder_open();
         let filtering = !locked && needle.is_empty() && !self.show_archived;
@@ -3427,6 +3795,7 @@ impl App {
             .chats
             .iter()
             .filter(|chat| chat.locked == locked)
+            .filter(|chat| !self.channels_view() || chat.is_channel())
             .filter(|chat| locked || chat.archived == self.show_archived || !needle.is_empty())
             // Searching still finds people never written to, and one being
             // opened stays.
@@ -3478,6 +3847,15 @@ impl App {
             })
         });
         chats
+    }
+
+    pub(crate) fn channels_view(&self) -> bool {
+        self.page == Page::Chats
+            && self.chat_filter == ChatFilter::Channels
+            && self.label_filter.is_none()
+            && !self.show_starred
+            && !self.show_archived
+            && !self.locked_folder_open()
     }
 
     /// Whether the chat list keeps the phone's favorites order instead of the
@@ -3646,18 +4024,23 @@ impl App {
         if !line.is_empty() {
             return Some(line);
         }
+        self.draft_attachment(chat)
+            .map(|kind| crate::i18n::gettext(self.locale, kind.label()).into_owned())
+    }
+
+    pub fn draft_attachment(&self, chat: &str) -> Option<crate::model::AttachmentPreviewKind> {
+        use crate::model::AttachmentPreviewKind as Kind;
         let attachment = &self.attachment_drafts.get(chat)?.pending.first()?.item;
         Some(match attachment {
-            Pending::File(path) | Pending::Document(path) => path.file_name().map_or_else(
-                || "📎".to_owned(),
-                |name| {
-                    name.to_string_lossy()
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                },
-            ),
-            Pending::Picture { .. } => crate::i18n::gettext(self.locale, "Image").into_owned(),
+            Pending::Picture { .. } => Kind::Photo,
+            Pending::Document(_) => Kind::Document,
+            Pending::File(path) => match mime_guess2::from_path(path).first_raw() {
+                Some("image/gif") => Kind::Gif,
+                Some("video/mp4") => Kind::Video,
+                Some(mime) if mime.starts_with("image/") => Kind::Photo,
+                Some(mime) if mime.starts_with("audio/") => Kind::Audio,
+                _ => Kind::Document,
+            },
         })
     }
 
@@ -3809,13 +4192,174 @@ impl App {
                 remote,
                 from,
             } => self.handle_call_video(local, remote, from),
+            Event::Communities(communities) => self.communities = communities,
+            Event::ChannelReactions { chat, entries } => {
+                self.channel_reactions
+                    .insert(chat, entries.into_iter().collect());
+            }
+            Event::ChannelQuestionLink { chat, result } => {
+                if !self.events_hidden
+                    && !self.app_lock.is_locked()
+                    && self.open_chat.as_ref() == Some(&chat)
+                {
+                    match result {
+                        Ok(url) => self.actions.push(Action::OpenUrl(url)),
+                        Err(error) => self.toast_error(crate::i18n::gettext(self.locale, error)),
+                    }
+                }
+            }
+            Event::Statuses(posts) => {
+                if !self.events_hidden
+                    && self
+                        .selected_status
+                        .as_ref()
+                        .is_some_and(|key| !posts.iter().any(|post| &post.key == key))
+                {
+                    self.close_status();
+                }
+                self.status_reactions
+                    .retain(|key, _| posts.iter().any(|post| &post.key == key));
+                self.statuses = posts;
+                if self.status_autoplay
+                    && self.page == Page::Status
+                    && !self.events_hidden
+                    && !self.app_lock.is_locked()
+                    && let Some(key) = self.selected_status.clone()
+                {
+                    self.play_status(&key);
+                }
+            }
+            Event::StatusChannelLink { key, result } => {
+                if !self.events_hidden
+                    && !self.app_lock.is_locked()
+                    && self.status_channel_pending
+                    && self.selected_status.as_ref() == Some(&key)
+                {
+                    self.status_channel_pending = false;
+                    match result {
+                        Ok(url) => self.actions.push(Action::OpenUrl(url)),
+                        Err(error) => self.toast_error(crate::i18n::gettext(self.locale, error)),
+                    }
+                }
+            }
+            Event::StatusReacted { key, result } => {
+                if self.status_reacting.remove(&key) {
+                    match result {
+                        Ok(emoji) if emoji.is_empty() => {
+                            self.status_reactions.remove(&key);
+                        }
+                        Ok(emoji) if self.statuses.iter().any(|post| post.key == key) => {
+                            self.status_reactions.insert(key, emoji);
+                        }
+                        Err(error) if !self.events_hidden => {
+                            self.toast_error(crate::i18n::gettext(self.locale, error));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::SpaceCreated { kind, result } => {
+                if self.space_creating == Some(kind) {
+                    self.space_creating = None;
+                    if !self.events_hidden {
+                        match result {
+                            Ok(id) => {
+                                if self.dialog == Some(Dialog::CreateSpace(kind)) {
+                                    self.dialog = None;
+                                    if kind == crate::model::SpaceKind::Channel
+                                        && self.channels_view()
+                                        && self.chat(&id).is_some()
+                                    {
+                                        self.actions.push(Action::OpenChat(id));
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                self.toast_error(crate::i18n::gettext(self.locale, error))
+                            }
+                        }
+                    }
+                }
+            }
+            Event::StatusAudience { can_post, privacy } => {
+                self.status_can_post = can_post;
+                self.status_privacy = privacy;
+            }
+            Event::StatusPrivacySaved(result) => {
+                self.status_privacy_saving = false;
+                if !self.events_hidden {
+                    match result {
+                        Ok(()) => {
+                            if matches!(self.dialog, Some(Dialog::EditStatusPrivacy(_))) {
+                                self.dialog = None;
+                                self.status_privacy_edit = None;
+                                self.status_privacy_members.clear();
+                                self.status_privacy_search.clear();
+                            }
+                            self.toast(crate::i18n::gettext(self.locale, "Status privacy saved"));
+                        }
+                        Err(error) => self.toast_error(crate::i18n::gettext(self.locale, error)),
+                    }
+                }
+            }
+            Event::StatusSent(result) => {
+                use crate::account::StatusSend;
+                let sending = self.status_send.take();
+                if !self.events_hidden {
+                    match (result, sending) {
+                        (Ok(()), Some(StatusSend::ReplyText)) => self.status_reply.clear(),
+                        (Ok(()), Some(StatusSend::ReplySticker)) => {
+                            self.toast(crate::i18n::gettext(self.locale, "Sticker sent"));
+                        }
+                        (Ok(()), Some(StatusSend::Repost)) => {
+                            self.toast(crate::i18n::gettext(self.locale, "Status reposted"));
+                        }
+                        (Ok(()), Some(StatusSend::Post)) => {
+                            self.status_draft.clear();
+                            if matches!(self.dialog, Some(Dialog::ComposeStatus { .. })) {
+                                self.dialog = None;
+                            }
+                        }
+                        (Err(error), _) => {
+                            self.toast_error(crate::i18n::gettext(self.locale, error))
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Event::CallLog(entries) => {
                 self.call_log = entries;
+                if !self.events_hidden && self.page == Page::Calls {
+                    self.mark_calls_seen();
+                }
                 self.call_log_loaded = true;
             }
             Event::Labels(labels) => {
                 self.labels = labels;
                 self.prune_labels();
+            }
+            Event::WhatsAppLists(lists) => self.whatsapp_lists = lists,
+            Event::WhatsAppListCreated => {
+                if !self.events_hidden {
+                    self.toast(crate::i18n::gettext(self.locale, "WhatsApp list created"));
+                }
+            }
+            Event::MemberTagSaved { chat, success } => {
+                if self.member_tag_pending.as_deref() == Some(&chat) {
+                    self.member_tag_pending = None;
+                    if !self.events_hidden {
+                        if success {
+                            if self.dialog == Some(Dialog::MemberTag(chat)) {
+                                self.dialog = None;
+                            }
+                        } else {
+                            self.toast_error(crate::i18n::gettext(
+                                self.locale,
+                                "Could not update the member tag",
+                            ));
+                        }
+                    }
+                }
             }
             Event::Drafts(drafts) => {
                 // Unsent text stored by an earlier session. Text typed in
@@ -4108,6 +4652,36 @@ impl App {
                     }
                 }
             }
+            Event::CapturedPhoto { chat, result } => {
+                if self.camera_pending.as_deref() == Some(chat.as_str()) {
+                    self.camera_pending = None;
+                    if live && self.open_chat.as_deref() == Some(chat.as_str()) {
+                        match result {
+                            Ok(photo) => {
+                                self.stage(Pending::Picture {
+                                    width: photo.width,
+                                    height: photo.height,
+                                    rgba: std::sync::Arc::new(photo.bytes),
+                                    texture: None,
+                                });
+                            }
+                            Err(error) => self.toast_error(error),
+                        }
+                    }
+                }
+            }
+            Event::ChatEventCreated { chat, error } => {
+                if self.chat_event_pending.as_deref() == Some(chat.as_str()) {
+                    self.chat_event_pending = None;
+                    if live {
+                        if let Some(error) = error {
+                            self.toast_error(error);
+                        } else if self.dialog == Some(Dialog::CreateChatEvent(chat)) {
+                            self.dialog = None;
+                        }
+                    }
+                }
+            }
             Event::InteractiveReplyState {
                 chat,
                 message,
@@ -4368,11 +4942,13 @@ impl App {
                 recent,
                 received,
                 emojis,
+                audio,
             } => {
                 self.stickers_saved = favorites;
                 self.sticker_packs = packs;
                 self.stickers = recent;
                 self.stickers_received = received;
+                self.sticker_sounds = audio;
                 self.stickers_pending = false;
                 self.sticker_import_pending = false;
                 // The picker belongs to the account on screen.
@@ -4541,7 +5117,11 @@ impl App {
                                 self.motion_playing = None;
                             }
                             if sound {
-                                self.actions.push(Action::PlayVoice { message, path });
+                                self.actions.push(Action::PlayStickerSound {
+                                    chat,
+                                    message,
+                                    path,
+                                });
                             } else if previewed {
                                 self.actions.push(Action::ExpandVideo { message, path });
                             }
@@ -5170,22 +5750,47 @@ impl App {
             LinkStatus::LoggedOut => {
                 if live {
                     self.invalidate_composer_undo();
+                    self.pdf_preview = None;
                 }
                 // Account-scoped lookup results are discarded by the worker.
                 // End their UI requests too, so a later account can retry.
                 self.new_contact_request = None;
                 self.new_contact_dialog_request = None;
                 self.new_contact_pending = false;
+                self.space_creating = None;
+                self.space_name.clear();
+                self.space_description.clear();
+                self.communities.clear();
+                self.whatsapp_lists.clear();
+                self.member_tag_pending = None;
+                self.statuses.clear();
+                self.status_reactions.clear();
+                self.status_reacting.clear();
+                self.status_privacy = None;
+                self.status_privacy_saving = false;
+                self.status_can_post = false;
+                self.status_send = None;
+                if !self.events_hidden {
+                    self.close_status();
+                    self.status_privacy_open = false;
+                    self.status_draft.clear();
+                }
                 let account = self.account().id.clone();
                 self.poll_voting.clear();
                 self.interactive_sending.clear();
                 self.poll_creating = false;
                 self.poll_draft = Default::default();
+                self.camera_pending = None;
+                self.chat_event_pending = None;
+                self.chat_event_draft = Default::default();
+                self.attachment_contact_search.clear();
+                self.attachment_contact_selection = None;
                 self.notifications.clear_account(&account);
                 self.chats.clear();
                 self.conversations.clear();
                 self.contacts.clear();
                 self.avatars.clear();
+                self.sticker_sounds.clear();
                 self.starred.clear();
                 self.show_starred = false;
                 self.stars.clear();
@@ -5535,6 +6140,7 @@ impl App {
     /// the chat it was opened over, and goes with it.
     fn set_open_chat(&mut self, id: Option<ChatId>) {
         if self.open_chat != id {
+            self.stop_sticker_playback();
             self.close_info();
         }
         self.open_chat = id;
@@ -6271,6 +6877,7 @@ impl App {
 
     /// Opens an eligible chat, parking the previous draft and restoring this chat's composer.
     fn open_chat(&mut self, id: ChatId) {
+        self.pdf_preview = None;
         // Notifications and stale actions must not open a locked chat from
         // outside the authenticated folder.
         if self.chat(&id).is_some_and(|chat| chat.locked) && !self.locked_folder_open() {
@@ -6280,6 +6887,24 @@ impl App {
             self.close_locked_folder();
             self.search.clear();
             self.search_hits.clear();
+        }
+        if self.page == Page::Status
+            || (self.page == Page::Communities && self.community_group(&id).is_none())
+        {
+            self.close_status();
+            self.status_privacy_open = false;
+            self.page = Page::Chats;
+            if self.chat_filter == ChatFilter::Channels {
+                self.chat_filter = ChatFilter::All;
+            }
+        }
+        if self.chat(&id).is_some_and(Chat::is_channel) {
+            self.backend.send(Command::OpenChannel(id.clone()));
+        } else if self.channels_view() {
+            self.chat_filter = ChatFilter::All;
+            self.search.clear();
+            self.search_hits.clear();
+            self.remember_list_filter();
         }
         self.reset_notification_throttle(&id);
         if self.open_chat.as_deref() != Some(id.as_str()) {
@@ -6357,9 +6982,7 @@ impl App {
         self.emoji_start = None;
         self.mention_start = None;
         self.set_open_chat(Some(id.clone()));
-        // The Calls tab keeps its history beside the chat; every other page
-        // gives way to the chat list.
-        if self.page != Page::Calls {
+        if !matches!(self.page, Page::Calls | Page::Communities) {
             self.page = Page::Chats;
         }
         self.scroll_to_bottom = true;
@@ -7425,6 +8048,8 @@ impl App {
         let destination = match &action {
             Action::SendText { chat, .. }
             | Action::SendLocation { chat, .. }
+            | Action::ShareContact { chat, .. }
+            | Action::CreateChatEvent { chat, .. }
             | Action::ReplyInteractive { chat, .. }
             | Action::CreatePoll { chat, .. }
             | Action::VotePoll { chat, .. }
@@ -7446,6 +8071,211 @@ impl App {
             return;
         }
         match action {
+            Action::CreateSpace(kind) => {
+                if self.dialog == Some(Dialog::CreateSpace(kind))
+                    && self.can_create_space(kind)
+                    && !self.space_name.trim().is_empty()
+                {
+                    let name = self.space_name.trim().to_owned();
+                    let description = self.space_description.trim().to_owned();
+                    self.space_creating = Some(kind);
+                    self.backend.send(Command::CreateSpace {
+                        kind,
+                        name,
+                        description,
+                    });
+                }
+            }
+            Action::ShowStatusPrivacy(open) if self.page == Page::Status => {
+                self.close_status();
+                self.status_privacy_open = open;
+            }
+            Action::ShowStatusPrivacy(_) => {}
+            Action::SaveStatusPrivacy(audience) => {
+                use crate::model::StatusAudience;
+                if self.page != Page::Status
+                    || !self.status_privacy_open
+                    || !self.is_connected()
+                    || self.status_privacy_saving
+                    || self.status_posting()
+                {
+                    return;
+                }
+                let Some(current) = self.status_privacy.as_ref() else {
+                    return;
+                };
+                if current.audience == StatusAudience::Other {
+                    return;
+                }
+                let mut members = match audience {
+                    StatusAudience::Contacts
+                        if self.dialog.is_none() && current.audience != audience =>
+                    {
+                        Vec::new()
+                    }
+                    StatusAudience::ExcludedContacts | StatusAudience::SelectedContacts
+                        if self.dialog == Some(Dialog::EditStatusPrivacy(audience))
+                            && self.status_privacy_edit.as_ref() == Some(current)
+                            && (audience != StatusAudience::SelectedContacts
+                                || !self.status_privacy_members.is_empty()) =>
+                    {
+                        self.status_privacy_members.iter().cloned().collect()
+                    }
+                    _ => return,
+                };
+                members.sort_unstable();
+                let baseline = current.clone();
+                self.status_privacy_saving = true;
+                self.backend.send(Command::SaveStatusPrivacy {
+                    baseline,
+                    audience,
+                    members,
+                });
+            }
+            Action::OpenStatus(key) => {
+                if self.page == Page::Status
+                    && let Some(post) = self.statuses.iter().find(|post| post.key == key)
+                {
+                    let media_missing = post.content.media().is_some_and(|media| {
+                        !media.path.as_ref().is_some_and(|path| path.is_file())
+                    });
+                    let playable = post.playable();
+                    self.close_status();
+                    self.status_privacy_open = false;
+                    self.selected_status = Some(key.clone());
+                    self.status_autoplay = playable;
+                    if media_missing {
+                        self.backend.send(Command::DownloadStatus(key));
+                    } else if playable {
+                        self.play_status(&key);
+                    }
+                }
+            }
+            Action::SeeStatus(key) => {
+                let needs_timer = self.status_timer.is_none();
+                if self.selected_status.as_ref() == Some(&key)
+                    && let Some(post) = self.statuses.iter_mut().find(|post| post.key == key)
+                {
+                    let was_seen = std::mem::replace(&mut post.seen, true);
+                    if needs_timer && !post.playable() {
+                        let duration = if matches!(post.content, Content::Text { .. }) {
+                            Duration::from_secs(8)
+                        } else {
+                            Duration::from_secs(5)
+                        };
+                        self.status_timer = Some(StatusTimer {
+                            duration,
+                            elapsed: Duration::ZERO,
+                            last_tick: Some(Instant::now()),
+                            paused: false,
+                        });
+                        ctx.request_repaint();
+                    }
+                    if !was_seen {
+                        self.backend.send(Command::OpenStatus(
+                            key,
+                            self.settings.send_read_receipts && !self.account_receipts_off,
+                        ));
+                    }
+                }
+            }
+            Action::OpenStatusChannel(key)
+                if self.selected_status.as_ref() == Some(&key)
+                    && !self.status_channel_pending
+                    && let Some(channel) = self.statuses.iter().find_map(|post| {
+                        (post.key == key).then_some(post.channel.as_ref()).flatten()
+                    }) =>
+            {
+                let id = channel.id.clone();
+                if self
+                    .chat(&id)
+                    .is_some_and(|chat| chat.is_channel() && !chat.left && !chat.locked)
+                {
+                    self.apply(Action::Open(Page::Chats), ctx);
+                    self.apply(Action::SetChatFilter(ChatFilter::Channels), ctx);
+                    self.open_chat(id);
+                } else if !self.chat(&id).is_some_and(|chat| chat.locked) {
+                    self.status_channel_pending = true;
+                    self.backend.send(Command::OpenStatusChannel(key));
+                } else {
+                    self.toast_error(crate::i18n::gettext(self.locale, "This channel is locked"));
+                }
+            }
+            Action::OpenStatusChannel(_) => {}
+            Action::CloseStatus => self.close_status(),
+            Action::LoadStatusStickers => {
+                if self.selected_status.is_some() && !self.stickers_pending {
+                    self.stickers_pending = self.stickers.is_empty()
+                        && self.stickers_saved.is_empty()
+                        && self.sticker_packs.is_empty()
+                        && self.stickers_received.is_empty();
+                    self.backend.send(Command::RecentStickers);
+                }
+            }
+            Action::ReactStatus(key, emoji) => {
+                if self.selected_status.as_ref() == Some(&key)
+                    && self.is_connected()
+                    && self.status_reacting.insert(key.clone())
+                {
+                    self.backend.send(Command::ReactStatus(key, emoji));
+                }
+            }
+            Action::RepostStatus(key) => {
+                if self.selected_status.as_ref() == Some(&key)
+                    && self.status_can_post
+                    && !self.status_posting()
+                    && self
+                        .statuses
+                        .iter()
+                        .any(|post| post.key == key && post.can_repost)
+                {
+                    self.status_send = Some(crate::account::StatusSend::Repost);
+                    self.backend.send(Command::RepostStatus(key));
+                }
+            }
+            Action::StepStatus(step) => {
+                self.step_status(step as isize, false, ctx);
+            }
+            Action::DownloadStatus(key) if self.selected_status.as_ref() == Some(&key) => {
+                self.status_autoplay = self
+                    .statuses
+                    .iter()
+                    .any(|post| post.key == key && post.playable());
+                self.backend.send(Command::DownloadStatus(key));
+            }
+            Action::PlayStatus(key) if self.selected_status.as_ref() == Some(&key) => {
+                if let Some(timer) = &mut self.status_timer {
+                    timer.paused = !timer.paused;
+                    timer.last_tick = Some(Instant::now());
+                    ctx.request_repaint();
+                } else {
+                    self.play_status(&key);
+                }
+            }
+            Action::ReplyStatus(key, reply)
+                if self.selected_status.as_ref() == Some(&key) && !self.status_posting() =>
+            {
+                self.status_send = Some(match &reply {
+                    crate::model::StatusReply::Text(_) => crate::account::StatusSend::ReplyText,
+                    crate::model::StatusReply::Sticker(_) => {
+                        crate::account::StatusSend::ReplySticker
+                    }
+                });
+                self.backend.send(Command::ReplyStatus(key, reply));
+            }
+            Action::PostStatus { text, media }
+                if self.page == Page::Status
+                    && self.status_can_post
+                    && !self.status_posting()
+                    && !self.status_privacy_saving =>
+            {
+                self.status_send = Some(crate::account::StatusSend::Post);
+                self.backend.send(Command::PostStatus { text, media });
+            }
+            Action::DownloadStatus(_)
+            | Action::PlayStatus(_)
+            | Action::ReplyStatus(..)
+            | Action::PostStatus { .. } => {}
             Action::FetchBlocklist => self.backend.send(Command::FetchBlocklist),
             Action::SetBlocked { chat, blocked } => {
                 if self.is_connected() && self.blocklist.editable() {
@@ -7453,6 +8283,31 @@ impl App {
                 }
             }
             Action::Open(page) => {
+                if page != self.page {
+                    self.selected_chats = None;
+                }
+                if self.page == Page::Status && page != self.page {
+                    self.close_status();
+                    self.status_privacy_open = false;
+                }
+                if page != self.page {
+                    self.stop_sticker_playback();
+                    match page {
+                        Page::Status => {
+                            self.close_info();
+                            self.close_chat_search();
+                            self.stop_conversation_playback();
+                            self.backend.send(Command::LoadStatuses);
+                        }
+                        Page::Communities => {
+                            self.close_info();
+                            self.close_chat_search();
+                            self.stop_conversation_playback();
+                            self.backend.send(Command::LoadCommunities);
+                        }
+                        _ => {}
+                    }
+                }
                 let opens_chats = page == Page::Chats;
                 // Privacy can change on the phone at any time, and nothing
                 // announces it: read it again whenever Settings opens.
@@ -7469,6 +8324,7 @@ impl App {
                 // The Calls page reads the account's calls as it opens, and
                 // opens on the call history rather than the new-call list.
                 if page == Page::Calls {
+                    self.mark_calls_seen();
                     self.backend.send(Command::LoadCallLog);
                     if self.page != Page::Calls {
                         self.new_call = false;
@@ -7665,6 +8521,7 @@ impl App {
                 }
             }
             Action::CloseChat => {
+                self.stop_sticker_playback();
                 self.close_info();
                 // A narrow window's Back from a picked call returns to the
                 // call history.
@@ -7800,6 +8657,12 @@ impl App {
                 self.toast("Requesting earlier messages from your phone");
             }
             Action::ToggleMotion { chat, message } => {
+                if self.is_sticker_sound(&chat, &message)
+                    && (self.open_chat.as_deref() != Some(chat.as_str())
+                        || (!self.chat_view() && self.page != Page::Communities))
+                {
+                    return;
+                }
                 let playing = (chat, message);
                 if self.motion_playing.as_ref() == Some(&playing) {
                     self.motion_playing = None;
@@ -8084,6 +8947,8 @@ impl App {
                 let allowed = crate::safety::can_open_attachment(&path);
                 if allowed && matches!(path.try_exists(), Ok(false)) {
                     self.attachment_missing(path);
+                } else if allowed && path.is_file() && crate::pdf::is_pdf(&path) {
+                    self.pdf_preview = Some(crate::pdf::Preview::open(path, ctx.clone()));
                 } else if allowed && path.is_file() {
                     if let Err(error) = open::that_detached(&path) {
                         self.toast_error(format!("Could not open the attachment: {error}"));
@@ -8095,6 +8960,7 @@ impl App {
                     }
                 }
             }
+            Action::ClosePdfPreview => self.pdf_preview = None,
             Action::OpenLog(path) => self.backend.send(Command::OpenLog(path)),
             Action::ExportChat {
                 chat,
@@ -8127,6 +8993,16 @@ impl App {
                     }
                 } else {
                     self.toast_error("The folder is unavailable");
+                }
+            }
+            Action::OpenChannelQuestion { chat, message } => {
+                if self.open_chat.as_ref() == Some(&chat)
+                    && self
+                        .chat(&chat)
+                        .is_some_and(|chat| chat.is_channel() && !chat.left)
+                {
+                    self.backend
+                        .send(Command::OpenChannelQuestion { chat, message });
                 }
             }
             Action::OpenUrl(url) => {
@@ -8516,6 +9392,48 @@ impl App {
                     self.backend.send(Command::PickFiles { chat, documents });
                 }
             }
+            Action::PickMedia(kind) => {
+                if let Some(chat) = self.open_chat.clone() {
+                    self.backend.send(Command::PickMedia { chat, kind });
+                }
+            }
+            Action::CapturePhoto => {
+                if self.camera_pending.is_none()
+                    && let Some(chat) = self.open_chat.clone()
+                {
+                    self.camera_pending = Some(chat.clone());
+                    self.backend.send(Command::CapturePhoto { chat });
+                    self.toast(crate::i18n::gettext(self.locale, "Taking a photo…"));
+                }
+            }
+            Action::ShareContact { chat, contact } => {
+                if self.dialog == Some(Dialog::ShareContact(chat.clone()))
+                    && self.open_chat.as_deref() == Some(chat.as_str())
+                    && self.is_saved_contact(&contact)
+                {
+                    self.backend.send(Command::ShareContact { chat, contact });
+                    self.dialog = None;
+                }
+            }
+            Action::CreateChatEvent {
+                chat,
+                name,
+                description,
+                starts_at,
+            } => {
+                if self.dialog == Some(Dialog::CreateChatEvent(chat.clone()))
+                    && self.open_chat.as_deref() == Some(chat.as_str())
+                    && self.chat_event_pending.is_none()
+                {
+                    self.chat_event_pending = Some(chat.clone());
+                    self.backend.send(Command::CreateChatEvent {
+                        chat,
+                        name,
+                        description,
+                        starts_at,
+                    });
+                }
+            }
             Action::SetComposerTools(open) => {
                 self.composer_tools_open = open;
                 if open {
@@ -8643,6 +9561,18 @@ impl App {
                 self.forget_unstaged_pictures();
             }
             Action::PlayVoice { message, path } => self.play_voice(message, path),
+            Action::PlayStickerSound {
+                chat,
+                message,
+                path,
+            } => {
+                if self.open_chat.as_deref() == Some(chat.as_str())
+                    && (self.chat_view() || self.page == Page::Communities)
+                    && self.is_sticker_sound(&chat, &message)
+                {
+                    self.play_voice(message, path);
+                }
+            }
             Action::PlayVideo { message, path } => self.play_video(message, path),
             Action::PlayVideoWhenDownloaded(message) => {
                 self.voice_chat = None;
@@ -9155,7 +10085,58 @@ impl App {
                 }
                 self.backend.send(Command::SetFavorite(chat, favorite));
             }
+            Action::OpenNewChatSidebar => {
+                if self.page != Page::Chats {
+                    self.apply(Action::Open(Page::Chats), ctx);
+                }
+                if self.channels_view() {
+                    self.apply(Action::SetChatFilter(ChatFilter::All), ctx);
+                }
+                self.apply(Action::ShowDialog(Dialog::NewChat), ctx);
+                self.new_chat_sidebar = true;
+                self.selected_chats = None;
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("new-chat-search")));
+            }
+            Action::ToggleChatSelection => {
+                self.selected_chats = self.selected_chats.is_none().then(HashSet::new);
+                if self.selected_chats.is_some() && !self.search.is_empty() {
+                    self.apply(Action::Search(String::new()), ctx);
+                }
+            }
+            Action::ToggleSelectedChat(id) => {
+                if let Some(chats) = &mut self.selected_chats
+                    && !chats.remove(&id)
+                {
+                    chats.insert(id);
+                }
+            }
+            Action::CreateWhatsAppList(name) => {
+                if self.dialog == Some(Dialog::NewWhatsAppList)
+                    && self.is_connected()
+                    && !name.trim().is_empty()
+                    && name.chars().count() <= crate::archive::NAME_LIMIT
+                {
+                    self.backend.send(Command::CreateWhatsAppList(name));
+                    self.dialog = None;
+                }
+            }
+            Action::SetWhatsAppListMembership { chat, list, member } => {
+                if self.is_connected() && self.whatsapp_lists.iter().any(|known| known.id == list) {
+                    self.backend
+                        .send(Command::SetWhatsAppListMembership { chat, list, member });
+                }
+            }
+            Action::SetMemberTag { chat, tag } => {
+                if self.dialog.as_ref() == Some(&Dialog::MemberTag(chat.clone()))
+                    && self.is_connected()
+                    && self.member_tag_pending.is_none()
+                {
+                    self.member_tag_pending = Some(chat.clone());
+                    self.backend.send(Command::SetMemberTag { chat, tag });
+                }
+            }
             Action::ShowDialog(dialog) => {
+                self.new_chat_sidebar = false;
                 self.cancel_contact_dialog_request();
                 self.clear_chat_lock_entry();
                 if dialog == Dialog::BlockedContacts {
@@ -9164,6 +10145,24 @@ impl App {
                 if dialog == Dialog::NewChat {
                     self.new_chat_search.clear();
                     self.new_group = None;
+                }
+                if dialog == Dialog::NewWhatsAppList {
+                    self.label_name.clear();
+                }
+                if let Dialog::MemberTag(chat) = &dialog {
+                    let Some(group) = self.chat(chat).filter(|group| {
+                        group.is_group()
+                            && group.can_send()
+                            && (!group.locked || self.locked_folder_open())
+                    }) else {
+                        return;
+                    };
+                    self.member_tag_draft = self
+                        .our_ids()
+                        .into_iter()
+                        .find_map(|id| group.member_tags.get(id))
+                        .cloned()
+                        .unwrap_or_default();
                 }
                 if let Dialog::AddGroupMembers(chat) = &dialog {
                     let Some(existing) = self
@@ -9183,6 +10182,20 @@ impl App {
                 }
                 if matches!(&dialog, Dialog::SendLocation(_)) {
                     self.location_draft.clear();
+                }
+                if matches!(&dialog, Dialog::ShareContact(_)) {
+                    self.attachment_contact_search.clear();
+                    self.attachment_contact_selection = None;
+                }
+                if let Dialog::CreateChatEvent(chat) = &dialog
+                    && self.chat_event_pending.as_deref() != Some(chat.as_str())
+                {
+                    self.chat_event_draft = Default::default();
+                    if let Ok(future) = jiff::Timestamp::from_second(crate::util::now() + 3600) {
+                        let local = future.to_zoned(jiff::tz::TimeZone::system());
+                        self.chat_event_draft.start =
+                            format!("{} {:02}:{:02}", local.date(), local.hour(), local.minute());
+                    }
                 }
                 if let Dialog::Forward { chat, messages } = &dialog {
                     self.forward_search.clear();
@@ -9206,12 +10219,59 @@ impl App {
                     self.new_contact_last.clear();
                     self.new_contact_pending = false;
                 }
+                if let Dialog::CreateSpace(kind) = dialog {
+                    if !self.can_create_space(kind) {
+                        return;
+                    }
+                    self.space_name.clear();
+                    self.space_description.clear();
+                }
+                if let Dialog::EditStatusPrivacy(audience) = dialog {
+                    if self.page != Page::Status
+                        || !self.status_privacy_open
+                        || !self.is_connected()
+                        || self.status_privacy_saving
+                        || self.status_posting()
+                        || matches!(
+                            audience,
+                            crate::model::StatusAudience::Contacts
+                                | crate::model::StatusAudience::Other
+                        )
+                    {
+                        return;
+                    }
+                    let Some(baseline) = self.status_privacy.clone().filter(|snapshot| {
+                        snapshot.audience != crate::model::StatusAudience::Other
+                    }) else {
+                        return;
+                    };
+                    self.status_privacy_members.clear();
+                    if audience == baseline.audience {
+                        self.status_privacy_members
+                            .extend(baseline.members.iter().cloned());
+                    }
+                    self.status_privacy_edit = Some(baseline);
+                    self.status_privacy_search.clear();
+                    ctx.memory_mut(|memory| {
+                        memory.request_focus(egui::Id::new(crate::ui::STATUS_PRIVACY_SEARCH));
+                    });
+                }
+                if matches!(dialog, Dialog::ComposeStatus { .. })
+                    && (self.page != Page::Status || self.status_posting())
+                {
+                    return;
+                }
                 self.contact_edit = None;
                 self.group_name_edit = None;
                 self.group_description_edit = None;
                 self.dialog = Some(dialog);
             }
             Action::CloseDialog => {
+                if matches!(self.dialog, Some(Dialog::EditStatusPrivacy(_))) {
+                    self.status_privacy_edit = None;
+                    self.status_privacy_members.clear();
+                    self.status_privacy_search.clear();
+                }
                 if matches!(self.dialog, Some(Dialog::ExportChat { .. }))
                     && self.chat_export.is_some()
                 {
@@ -9308,6 +10368,11 @@ impl App {
                 self.label_filter = None;
                 self.show_archived = false;
                 self.unread_kept.clear();
+                if self.channels_view()
+                    && self.current_chat().is_some_and(|chat| !chat.is_channel())
+                {
+                    self.apply(Action::CloseChat, ctx);
+                }
                 self.remember_list_filter();
             }
             Action::SetCallFilter(filter) => {
@@ -10530,7 +11595,9 @@ impl App {
         self.tick(ctx);
         self.tick_audio(ctx);
         self.tick_video(ctx);
+        self.tick_status(ctx, Instant::now());
         self.apply_actions(ctx);
+        self.handle_notification_replies();
         self.sync_chat_export_permission();
         self.sync_prefetch();
         self.hold_media();
@@ -10657,6 +11724,7 @@ impl App {
             return;
         }
         self.app_lock.lock();
+        self.pdf_preview = None;
         // Nothing private stays readable in the tree behind the lock screen.
         self.announcer.forget_private();
         self.window_focused = false;
@@ -10852,7 +11920,11 @@ impl App {
             self.toast_error(error);
         }
         if let Some(finished) = self.player.take_finished() {
-            self.continue_voice(&finished);
+            if finished.starts_with("status:") {
+                self.status_media_finished = self.selected_status.is_some();
+            } else {
+                self.continue_voice(&finished);
+            }
         }
         if let Some(error) = self.recording.as_ref().and_then(Recorder::failure) {
             self.recording = None;
@@ -10883,7 +11955,13 @@ impl App {
     /// Shows the playing video's frames, stops it once its chat is left, and
     /// hands a video it cannot decode to the system player.
     fn tick_video(&mut self, ctx: &egui::Context) {
-        if self.video.message().is_some() && self.video_chat != self.open_chat {
+        let status_video = self.page == Page::Status
+            && self.selected_status.is_some()
+            && self
+                .video
+                .message()
+                .is_some_and(|id| id.starts_with("status:"));
+        if !status_video && self.video.message().is_some() && self.video_chat != self.open_chat {
             self.video.stop();
         }
         // The viewer shows the open chat's media, and leaves with it.
@@ -10899,13 +11977,55 @@ impl App {
         }
         // Larger frames while the viewer shows the clip, the bubble's size
         // otherwise. Only a clip on the viewer plays while it is open.
-        self.video.set_expanded(self.image_preview.is_some());
+        self.video
+            .set_expanded(self.image_preview.is_some() || self.page == Page::Status);
         if let Some(crate::video::Notice::Unsupported(path)) = self.video.poll(ctx) {
+            if status_video {
+                self.toast_error(crate::i18n::gettext(
+                    self.locale,
+                    "Could not play this status video",
+                ));
+                return;
+            }
             self.toast(crate::i18n::gettext(
                 self.locale,
                 "This video opens in your system player",
             ));
             self.actions.push(Action::OpenFile(path));
+        } else if status_video && self.video.message().is_none() {
+            self.status_media_finished = true;
+        }
+    }
+
+    fn tick_status(&mut self, ctx: &egui::Context, now: Instant) {
+        let waiting = self.status_channel_pending
+            || self.status_posting()
+            || egui::Popup::is_any_open(ctx)
+            || !self.status_reply.trim().is_empty()
+            || ctx.memory(|memory| memory.has_focus(egui::Id::new(crate::ui::STATUS_REPLY)));
+        if self.status_media_finished && !waiting {
+            self.step_status(1, true, ctx);
+            return;
+        }
+        let Some(timer) = &mut self.status_timer else {
+            return;
+        };
+        if timer.paused || waiting {
+            timer.last_tick = None;
+            return;
+        }
+        let since = timer.last_tick.replace(now).unwrap_or(now);
+        timer.elapsed += now.saturating_duration_since(since);
+        let left = timer.duration.saturating_sub(timer.elapsed);
+        if left.is_zero() {
+            self.step_status(1, true, ctx);
+        } else {
+            let tick = if crate::motion::screen_reader_attached(ctx) {
+                crate::motion::STEP
+            } else {
+                Duration::from_millis(40)
+            };
+            ctx.request_repaint_after(left.min(tick));
         }
     }
 
@@ -11049,6 +12169,19 @@ impl App {
             .is_some_and(|(chat, message)| self.is_sticker_sound(chat, message))
         {
             self.motion_playing = None;
+        }
+    }
+
+    fn stop_sticker_playback(&mut self) {
+        self.cancel_sticker_sound();
+        if self
+            .player
+            .active_message()
+            .is_some_and(|message| self.voice_is_sticker(message))
+        {
+            self.player.stop();
+            self.voice_chat = None;
+            self.voice_clip_chat = None;
         }
     }
 
@@ -12493,6 +13626,17 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
     now - message_at <= 60
 }
 
+fn notification_reply_allowed(account: &crate::account::Account, id: &str) -> bool {
+    account.settings.notifications
+        && account.link.is_connected()
+        && !account.blocklist.contains(id)
+        && account
+            .chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .is_some_and(|chat| !chat.locked && !chat.archived && chat.can_send())
+}
+
 mod calls;
 pub use calls::CallPerson;
 
@@ -13681,10 +14825,14 @@ mod tests {
         app.open_chat(chat.into());
         app.stage_files(vec!["Synthetic document.pdf".into()]);
         app.apply(Action::CloseChat, &egui::Context::default());
+        assert_eq!(app.draft_preview(chat).as_deref(), Some("Document"));
+        app.attachment_drafts.get_mut(chat).unwrap().pending[0].item =
+            Pending::File("e334adab56dfb6cf4412f199b.png".into());
         assert_eq!(
-            app.draft_preview(chat).as_deref(),
-            Some("Synthetic document.pdf")
+            app.draft_attachment(chat),
+            Some(crate::model::AttachmentPreviewKind::Photo)
         );
+        assert_eq!(app.draft_preview(chat).as_deref(), Some("Photo"));
         app.attachment_drafts.get_mut(chat).unwrap().pending = vec![Staged {
             id: 1,
             item: Pending::Picture {
@@ -13695,7 +14843,7 @@ mod tests {
             },
             preview: None,
         }];
-        assert_eq!(app.draft_preview(chat).as_deref(), Some("Image"));
+        assert_eq!(app.draft_preview(chat).as_deref(), Some("Photo"));
         app.open_chat(chat.into());
         app.pending.clear();
         app.composer = "Active text stays in the composer".into();
@@ -15317,6 +16465,87 @@ mod tests {
     }
 
     #[test]
+    fn a_notification_reply_uses_the_receiving_account_and_leaves_drafts_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = two_accounts(directory.path());
+        let chat = "15550003333@s.whatsapp.net";
+        for account in &mut app.accounts {
+            account.chats.push(Chat::new(chat.into(), "Ada".into()));
+            account
+                .drafts
+                .insert(chat.into(), "a different draft".into());
+        }
+        let target = crate::notify::NotificationTarget {
+            account: app.accounts[1].id.clone(),
+            chat: chat.into(),
+            message: Some("m1".into()),
+        };
+        app.notification_replies
+            .lock()
+            .unwrap()
+            .push(crate::notify::NotificationReply {
+                target,
+                text: "  Hello 🙂  ".into(),
+            });
+
+        app.handle_notification_replies();
+        app.handle_notification_replies();
+
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::ReplyNotification { chat: to, text } if to == chat && text == "Hello 🙂"
+        ));
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.active, 0);
+        assert!(app.actions.is_empty());
+        for account in &app.accounts {
+            assert_eq!(account.drafts[chat], "a different draft");
+        }
+    }
+
+    #[test]
+    fn a_notification_reply_rechecks_locks_and_connectivity() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = two_accounts(directory.path());
+        let chat = "15550003333@s.whatsapp.net";
+        app.accounts[1]
+            .chats
+            .push(Chat::new(chat.into(), "Ada".into()));
+        let target = crate::notify::NotificationTarget {
+            account: app.accounts[1].id.clone(),
+            chat: chat.into(),
+            message: Some("m1".into()),
+        };
+        let reply = |app: &mut App, text: &str| {
+            app.notification_replies
+                .lock()
+                .unwrap()
+                .push(crate::notify::NotificationReply {
+                    target: target.clone(),
+                    text: text.into(),
+                });
+            app.handle_notification_replies();
+        };
+
+        reply(&mut app, "  ");
+        assert!(app.actions.is_empty());
+        app.accounts[1].chats[0].locked = true;
+        reply(&mut app, "chat locked");
+        app.accounts[1].chats[0].locked = false;
+        app.accounts[1].link = LinkStatus::Connecting;
+        reply(&mut app, "offline");
+        app.accounts[1].link = LinkStatus::Connected;
+        app.app_lock = crate::app_lock::AppLock::new(true);
+        reply(&mut app, "app locked");
+        app.app_lock.release();
+        app.settings.notification_content = false;
+        reply(&mut app, "previews hidden");
+
+        assert!(commands.try_recv().is_err());
+        assert!(app.app_lock.deferred.is_empty());
+    }
+
+    #[test]
     fn removing_an_earlier_account_keeps_the_open_one() {
         let directory = tempfile::tempdir().unwrap();
         let dirs = AppDirs::under(directory.path());
@@ -16156,6 +17385,7 @@ mod tests {
             recent: Vec::new(),
             received: Vec::new(),
             emojis: std::collections::HashMap::new(),
+            audio: Default::default(),
         }
     }
 
@@ -18311,6 +19541,25 @@ mod tests {
 
     /// #662: a file that is gone is not a safety question, and its folder
     /// would not help. The bubble gets its download control back.
+    #[test]
+    fn a_pdf_attachment_opens_in_the_app_viewer() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Fixture.PDF");
+        std::fs::write(&path, b"%PDF-1.4\n").unwrap();
+
+        app.apply(Action::OpenFile(path), &ctx);
+        assert_eq!(
+            app.pdf_preview
+                .as_ref()
+                .map(|preview| preview.name.as_str()),
+            Some("Fixture.PDF")
+        );
+        app.apply(Action::ClosePdfPreview, &ctx);
+        assert!(app.pdf_preview.is_none());
+    }
+
     #[test]
     fn opening_a_missing_attachment_says_so_and_asks_to_mend_it() {
         let ctx = egui::Context::default();
@@ -24879,6 +26128,378 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_community_group_keeps_the_communities_page() {
+        use crate::model::{Community, CommunityGroup, CommunityGroupKind};
+
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let group = Chat::new("123@g.us".into(), "Fixture team".into());
+        let peer = Chat::new(
+            "15550000123@s.whatsapp.net".into(),
+            "Fixture contact".into(),
+        );
+        app.communities.push(Community {
+            id: "456@g.us".into(),
+            name: "Fixture community".into(),
+            groups: vec![CommunityGroup {
+                id: group.id.clone(),
+                name: group.name.clone(),
+                kind: CommunityGroupKind::Group,
+            }],
+        });
+        app.chats = vec![group.clone(), peer.clone()];
+        app.open_chat = Some(peer.id.clone());
+        app.apply(Action::Open(Page::Communities), &ctx);
+        assert!(app.current_chat().is_none());
+        assert_eq!(app.visible_chats().len(), 1);
+        assert_eq!(app.visible_chats()[0].id, group.id);
+        app.apply(Action::OpenChat(group.id.clone()), &ctx);
+        assert_eq!(app.page, Page::Communities);
+        assert_eq!(app.current_chat().map(|chat| &chat.id), Some(&group.id));
+        assert!(app.chat_view());
+        app.apply(Action::CloseChat, &ctx);
+        assert_eq!(app.page, Page::Communities);
+        app.apply(Action::OpenChat(peer.id), &ctx);
+        assert_eq!(app.page, Page::Chats);
+    }
+
+    #[test]
+    fn creating_a_channel_sends_one_request_from_the_channels_page() {
+        use crate::model::SpaceKind;
+
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.link = LinkStatus::Connected;
+        app.chat_filter = ChatFilter::Channels;
+        app.apply(
+            Action::ShowDialog(Dialog::CreateSpace(SpaceKind::Channel)),
+            &ctx,
+        );
+        app.space_name = "  Fixture bulletin  ".into();
+        app.space_description = "  Updates  ".into();
+        app.apply(Action::CreateSpace(SpaceKind::Channel), &ctx);
+        app.apply(Action::CreateSpace(SpaceKind::Channel), &ctx);
+
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::CreateSpace { kind: SpaceKind::Channel, name, description })
+                if name == "Fixture bulletin" && description == "Updates"
+        ));
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.space_creating, Some(SpaceKind::Channel));
+        assert!(app.channels_view());
+    }
+
+    #[test]
+    fn status_privacy_edit_requires_save_and_waits_for_the_worker() {
+        use crate::model::{StatusAudience, StatusPrivacy};
+
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.apply(Action::Open(Page::Status), &ctx);
+        app.apply(Action::ShowStatusPrivacy(true), &ctx);
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.link = LinkStatus::Connected;
+        let id = "15550000123@s.whatsapp.net".to_owned();
+        let baseline = StatusPrivacy {
+            audience: StatusAudience::ExcludedContacts,
+            members: vec![id.clone()],
+            facebook: None,
+            instagram: None,
+        };
+        app.status_privacy = Some(baseline.clone());
+        let audience = StatusAudience::ExcludedContacts;
+        let dialog = Dialog::EditStatusPrivacy(audience);
+        app.apply(Action::ShowDialog(dialog.clone()), &ctx);
+        assert!(app.status_privacy_members.remove(&id));
+        assert!(commands.try_recv().is_err());
+
+        app.apply(Action::SaveStatusPrivacy(audience), &ctx);
+        app.apply(Action::SaveStatusPrivacy(audience), &ctx);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SaveStatusPrivacy { baseline: previous, audience: choice, members })
+                if previous == baseline && choice == audience && members.is_empty()
+        ));
+        assert!(commands.try_recv().is_err());
+        assert!(app.status_privacy_saving);
+        assert_eq!(app.dialog, Some(dialog));
+        assert_eq!(app.status_privacy, Some(baseline));
+    }
+
+    #[test]
+    fn status_privacy_all_contacts_saves_inline_without_carrying_exclusions() {
+        use crate::model::{StatusAudience, StatusPrivacy};
+
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.apply(Action::Open(Page::Status), &ctx);
+        app.apply(Action::ShowStatusPrivacy(true), &ctx);
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.link = LinkStatus::Connected;
+        let baseline = StatusPrivacy {
+            audience: StatusAudience::ExcludedContacts,
+            members: vec!["15550000123@s.whatsapp.net".into()],
+            facebook: None,
+            instagram: None,
+        };
+        app.status_privacy = Some(baseline.clone());
+        let audience = StatusAudience::Contacts;
+
+        app.apply(
+            Action::ShowDialog(Dialog::EditStatusPrivacy(audience)),
+            &ctx,
+        );
+        assert_eq!(app.dialog, None);
+        assert!(commands.try_recv().is_err());
+        app.apply(Action::SaveStatusPrivacy(audience), &ctx);
+        app.apply(Action::SaveStatusPrivacy(audience), &ctx);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SaveStatusPrivacy { baseline: previous, audience: choice, members })
+                if previous == baseline && choice == audience && members.is_empty()
+        ));
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.status_privacy, Some(baseline));
+        assert!(app.status_privacy_open);
+        assert_eq!(app.dialog, None);
+    }
+
+    #[test]
+    fn status_privacy_opens_and_closes_within_status() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.apply(Action::Open(Page::Status), &ctx);
+        app.apply(Action::ShowStatusPrivacy(true), &ctx);
+        assert!(app.status_privacy_open);
+        assert_eq!(app.page, Page::Status);
+        app.apply(Action::ShowStatusPrivacy(false), &ctx);
+        assert!(!app.status_privacy_open);
+        app.apply(Action::ShowStatusPrivacy(true), &ctx);
+        app.apply(Action::Open(Page::Chats), &ctx);
+        assert!(!app.status_privacy_open);
+    }
+
+    #[test]
+    fn desktop_updates_call_badge_keeps_its_seen_position_after_restart() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let mut entry =
+            crate::archive::tests::message("15550000000@s.whatsapp.net", "missed", 200, false);
+        entry.content = Content::Call {
+            video: false,
+            status: crate::model::CallStatus::Missed,
+            duration: 0,
+            group: false,
+            participants: None,
+        };
+        app.apply_backend_event(Event::CallLog(vec![entry.clone()]), true);
+        assert_eq!(app.unseen_calls(), 1);
+        app.apply(Action::Open(Page::Calls), &ctx);
+        let serialized = serde_json::to_string(&app.account().settings).unwrap();
+        let mut reopened = self::app();
+        reopened.account_mut().settings = serde_json::from_str(&serialized).unwrap();
+        reopened.apply_backend_event(Event::CallLog(vec![entry.clone()]), true);
+        assert_eq!(reopened.unseen_calls(), 0);
+        entry.timestamp = 201;
+        reopened.apply_backend_event(Event::CallLog(vec![entry]), true);
+        assert_eq!(reopened.unseen_calls(), 1);
+    }
+
+    #[test]
+    fn desktop_updates_status_steps_only_through_the_current_contact() {
+        use crate::model::{StatusKey, StatusPost};
+        let mut app = app();
+        let ctx = egui::Context::default();
+        for (sender, timestamp) in [("A", 100), ("B", 200), ("A", 300)] {
+            app.statuses.push(StatusPost {
+                key: StatusKey {
+                    sender: sender.into(),
+                    id: timestamp.to_string(),
+                },
+                timestamp,
+                own: false,
+                seen: true,
+                color: None,
+                catalog_music: false,
+                channel: None,
+                can_repost: false,
+                thumbnail: None,
+                content: Content::text("Text status"),
+            });
+        }
+        app.page = Page::Status;
+        let first = app.statuses[0].key.clone();
+        let next = app.statuses[2].key.clone();
+        app.apply(Action::OpenStatus(first.clone()), &ctx);
+        app.apply(Action::StepStatus(1), &ctx);
+        assert_eq!(app.selected_status.as_ref(), Some(&next));
+        app.apply(Action::StepStatus(1), &ctx);
+        assert_eq!(app.selected_status.as_ref(), Some(&next));
+        app.apply(Action::StepStatus(-1), &ctx);
+        assert_eq!(app.selected_status.as_ref(), Some(&first));
+
+        app.apply(Action::SeeStatus(first.clone()), &ctx);
+        assert_eq!(app.status_timing(), Some((0.0, true)));
+        let started = app.status_timer.as_ref().unwrap().last_tick.unwrap();
+        app.tick_status(&ctx, started + Duration::from_secs(4));
+        assert_eq!(app.status_timing(), Some((0.5, true)));
+
+        app.apply(Action::PlayStatus(first), &ctx);
+        let paused = app.status_timer.as_ref().unwrap().last_tick.unwrap();
+        app.tick_status(&ctx, paused + Duration::from_secs(30));
+        assert_eq!(app.status_timing(), Some((0.5, false)));
+        let first = app.selected_status.clone().unwrap();
+        app.apply(Action::PlayStatus(first), &ctx);
+        let resumed = app.status_timer.as_ref().unwrap().last_tick.unwrap();
+        app.tick_status(&ctx, resumed + Duration::from_secs(4));
+        assert_eq!(app.selected_status.as_ref(), Some(&next));
+        assert_eq!(app.status_timing(), None);
+        app.apply(Action::SeeStatus(next), &ctx);
+        assert_eq!(app.status_timing(), Some((0.0, true)));
+        let started = app.status_timer.as_ref().unwrap().last_tick.unwrap();
+        app.tick_status(&ctx, started + Duration::from_secs(8));
+        assert!(app.selected_status.is_none());
+    }
+
+    #[test]
+    fn status_source_channel_opens_inside_zapfast_when_present() {
+        use crate::model::{StatusChannel, StatusKey, StatusPost};
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.page = Page::Status;
+        let channel = "351@newsletter".to_owned();
+        app.chats.push(Chat::new(channel.clone(), "Fixture".into()));
+        let key = StatusKey {
+            sender: "15550000002@s.whatsapp.net".into(),
+            id: "status-with-source".into(),
+        };
+        app.statuses.push(StatusPost {
+            key: key.clone(),
+            own: false,
+            seen: true,
+            color: None,
+            catalog_music: false,
+            channel: Some(StatusChannel {
+                id: channel.clone(),
+                server_id: Some(7),
+            }),
+            can_repost: false,
+            thumbnail: None,
+            timestamp: 100,
+            content: Content::text("Forwarded update"),
+        });
+        app.apply(Action::OpenStatus(key.clone()), &ctx);
+        app.apply(Action::OpenStatusChannel(key), &ctx);
+        assert!(app.channels_view());
+        assert_eq!(app.open_chat, Some(channel));
+        assert!(app.selected_status.is_none());
+    }
+
+    #[test]
+    fn status_video_autoplays_once_when_its_download_arrives() {
+        use crate::model::{Media, MediaState, StatusKey, StatusPost};
+
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.page = Page::Status;
+        app.open_chat = Some("15550000001@s.whatsapp.net".into());
+        app.video.silence();
+        app.video.set_speed(2.0);
+        app.video.toggle_mute();
+        let key = StatusKey {
+            sender: "15550000002@s.whatsapp.net".into(),
+            id: "test-status".into(),
+        };
+        let mut post = StatusPost {
+            key: key.clone(),
+            timestamp: 100,
+            own: false,
+            seen: true,
+            color: None,
+            thumbnail: None,
+            catalog_music: false,
+            channel: None,
+            can_repost: false,
+            content: Content::Video {
+                media: Media {
+                    mime: "video/mp4".into(),
+                    size: 0,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: None,
+                    state: MediaState::Idle,
+                },
+                note: false,
+                gif: false,
+                caption: None,
+                seconds: None,
+            },
+        };
+        app.statuses = vec![post.clone()];
+        app.apply(Action::OpenStatus(key.clone()), &ctx);
+        assert!(app.status_autoplay);
+        assert!(app.video.message().is_none());
+
+        let media = post.content.media_mut().unwrap();
+        media.state = MediaState::Idle;
+        media.path = Some(PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/video/sample.mp4"
+        )));
+        app.apply_backend_event(Event::Statuses(vec![post.clone()]), true);
+        assert!(app.video.is_active());
+        assert!(!app.video.muted());
+        assert_eq!(app.video.speed(), 1.0);
+        assert!(!app.status_autoplay);
+        app.tick_video(&ctx);
+        assert_eq!(app.video.message(), Some(post.player_id().as_str()));
+
+        app.apply(Action::PlayStatus(key), &ctx);
+        app.apply_backend_event(Event::Statuses(vec![post.clone()]), true);
+        assert!(!app.video.is_active());
+        app.apply(Action::CloseStatus, &ctx);
+        app.apply_backend_event(Event::Statuses(vec![post]), true);
+        assert!(app.video.message().is_none());
+        assert!(app.video.muted());
+        assert_eq!(app.video.speed(), 2.0);
+    }
+
+    #[test]
+    fn desktop_updates_new_chat_sidebar_lists_only_saved_contacts() {
+        let mut app = app();
+        let saved = "15550000001@s.whatsapp.net".to_owned();
+        let stranger = "15550000002@s.whatsapp.net".to_owned();
+        for (id, full_name) in [(&saved, Some("Ada".to_owned())), (&stranger, None)] {
+            app.contacts.insert(
+                id.clone(),
+                Contact {
+                    id: id.clone(),
+                    full_name,
+                    push_name: Some("Push name".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        app.chats.push(Chat::new(stranger, "Stranger".into()));
+        app.apply(Action::OpenNewChatSidebar, &egui::Context::default());
+        assert!(app.new_chat_in_sidebar());
+        let choices = crate::ui::dialogs::saved_contact_choices(&app, "");
+        assert_eq!(
+            choices
+                .iter()
+                .map(|contact| contact.id.as_str())
+                .collect::<Vec<_>>(),
+            [saved.as_str()]
+        );
+    }
+
+    #[test]
     fn channels_have_their_own_chip_and_archived_chats_theirs() {
         let mut app = app();
         let ctx = egui::Context::default();
@@ -24901,6 +26522,15 @@ mod tests {
         assert_eq!(app.unread_chats(ChatFilter::Channels), 1);
         app.apply(Action::SetChatFilter(ChatFilter::Channels), &ctx);
         assert_eq!(names(&app), ["News"]);
+        assert!(app.channels_view());
+        app.search = "Ada".into();
+        assert!(
+            names(&app).is_empty(),
+            "channel search must not reveal private chats"
+        );
+        app.search = "News".into();
+        assert_eq!(names(&app), ["News"]);
+        app.search.clear();
         app.apply(Action::ShowArchived(true), &ctx);
         assert_eq!(names(&app), ["Old"]);
         assert_eq!(app.archived_unread(), 1);
@@ -25691,7 +27321,7 @@ mod tests {
     }
 
     #[test]
-    fn an_audio_sticker_plays_its_sound_at_normal_speed() {
+    fn an_audio_sticker_plays_at_normal_speed_and_stops_on_chat_change() {
         let mut app = app();
         let ctx = egui::Context::default();
         let chat = "1@s.whatsapp.net";
@@ -25716,6 +27346,45 @@ mod tests {
             vec![sticker, message(chat, "voice", 2)];
         assert_eq!(app.voice_speed_for(Some("sticker")), 1.0);
         assert_eq!(app.voice_speed_for(Some("voice")), 2.0);
+
+        let other = "2@s.whatsapp.net";
+        app.chats.push(Chat::new(other.into(), "Bea".into()));
+        let file = std::path::PathBuf::from("unavailable-sound-fixture.ogg");
+        let sound = Action::PlayStickerSound {
+            chat: chat.into(),
+            message: "sticker".into(),
+            path: file.clone(),
+        };
+        app.apply(
+            Action::ToggleMotion {
+                chat: chat.into(),
+                message: "sticker".into(),
+            },
+            &ctx,
+        );
+        assert!(app.motion_playing.is_some());
+        app.open_chat(other.into());
+        assert!(app.motion_playing.is_none());
+        app.apply(sound.clone(), &ctx);
+        assert_eq!(app.player.active_message(), None);
+
+        app.open_chat(chat.into());
+        app.apply(sound, &ctx);
+        assert_eq!(app.player.active_message(), Some("sticker"));
+        app.open_chat(other.into());
+        assert_eq!(app.player.active_message(), None);
+
+        app.open_chat(chat.into());
+        app.apply(
+            Action::PlayVoice {
+                message: "voice".into(),
+                path: file,
+            },
+            &ctx,
+        );
+        assert_eq!(app.player.active_message(), Some("voice"));
+        app.open_chat(other.into());
+        assert_eq!(app.player.active_message(), Some("voice"));
     }
 
     #[test]
@@ -27010,12 +28679,14 @@ mod app_lock_tests {
     #[test]
     fn notifications_while_locked_carry_no_chat_sender_text_or_picture() {
         let mut app = unlocked_app();
+        app.link = LinkStatus::Connected;
         let message = incoming(&mut app);
         app.chats[0].notification_sound = Some(crate::settings::NotificationSound::Alert);
         app.maybe_notify(CHAT, &message);
         let shown = app.notifications.shown.last().unwrap().clone();
         assert_eq!(shown.title, "Ada Lovelace");
         assert_eq!(shown.body, "the engine is ready");
+        assert!(shown.can_reply);
 
         app.lock_app();
         app.maybe_notify(CHAT, &message);
@@ -27023,6 +28694,7 @@ mod app_lock_tests {
         assert_eq!(shown.title, "ZapFast");
         assert_eq!(shown.body, "New message");
         assert_eq!(shown.picture, None);
+        assert!(!shown.can_reply);
         assert_eq!(
             shown.sound, app.settings.message_sound,
             "the chat's own sound would name it"

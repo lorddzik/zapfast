@@ -84,7 +84,10 @@ fn choosing(app: &mut App, ui: &mut egui::Ui) {
         .map(|draft| draft.members.clone())
         .unwrap_or_default();
     if !members.is_empty() {
-        chips(app, ui, &members);
+        super::widgets::contact_chips(app, ui, &members, |app, id| {
+            app.actions
+                .push(Action::ToggleNewGroupMember(id.to_owned()));
+        });
         ui.add_space(2.0);
     }
     let width = ui.available_width();
@@ -172,56 +175,6 @@ fn choosing(app: &mut App, ui: &mut egui::Ui) {
                 });
             }
         });
-    });
-}
-
-/// The people picked so far, each a chip that lets them go when clicked.
-fn chips(app: &mut App, ui: &mut egui::Ui, members: &[String]) {
-    let palette = app.palette;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for id in members {
-            let name = app.display_name(id);
-            let picture = app.avatar(id);
-            let label = crate::i18n::gettext(app.locale, "Remove {name}").replace("{name}", &name);
-            let line = super::widgets::line(ui, &name, theme::medium(13.0), palette.text, 140.0, 1);
-            let avatar = 22.0;
-            let size = vec2(4.0 + avatar + 6.0 + line.size().x + 6.0 + 12.0 + 8.0, 30.0);
-            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-            theme::reveal_focus(&response);
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
-            if ui.is_rect_visible(rect) {
-                let fill = if response.hovered() || response.has_focus() {
-                    palette.surface_hover
-                } else {
-                    palette.surface
-                };
-                ui.painter().rect_filled(rect, CornerRadius::same(15), fill);
-                let face = Rect::from_center_size(
-                    pos2(rect.left() + 4.0 + avatar / 2.0, rect.center().y),
-                    egui::Vec2::splat(avatar),
-                );
-                super::widgets::paint_avatar(ui, &palette, face, &name, id, picture.as_deref());
-                line.paint(
-                    ui,
-                    pos2(face.right() + 6.0, rect.center().y - line.size().y / 2.0),
-                    palette.text,
-                );
-                let cross = Rect::from_center_size(
-                    pos2(rect.right() - 8.0 - 6.0, rect.center().y),
-                    egui::Vec2::splat(12.0),
-                );
-                theme::paint_icon(ui, Icon::X, cross, 12.0, palette.secondary);
-            }
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(&label)
-                .clicked()
-            {
-                app.actions.push(Action::ToggleNewGroupMember(id.clone()));
-            }
-        }
     });
 }
 

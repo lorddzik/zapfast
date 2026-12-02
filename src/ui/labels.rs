@@ -165,7 +165,20 @@ pub fn chat_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palett
     let locale = app.locale;
     let manage = gettext(locale, "Manage labels…");
     // Owned, since the rows below change `app`.
-    let names: Vec<String> = app.labels.iter().map(|label| label.name.clone()).collect();
+    let synced: Vec<_> = app
+        .whatsapp_lists
+        .iter()
+        .filter(|list| {
+            list.rule == crate::model::WhatsAppListRule::Members && !list.name.is_empty()
+        })
+        .cloned()
+        .collect();
+    let names: Vec<String> = app
+        .labels
+        .iter()
+        .map(|label| label.name.clone())
+        .chain(synced.iter().map(|list| list.name.clone()))
+        .collect();
     let items: Vec<&str> = names
         .iter()
         .map(String::as_str)
@@ -178,6 +191,21 @@ pub fn chat_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palett
         &gettext(locale, "Labels"),
         &items,
         |ui| {
+            ui.add_enabled_ui(app.is_connected(), |ui| {
+                for list in &synced {
+                    let member = app.chat_wears(chat, &list.id);
+                    if widgets::menu_item(ui, palette, member.then_some(Icon::Check), &list.name) {
+                        app.actions.push(Action::SetWhatsAppListMembership {
+                            chat: chat.id.clone(),
+                            list: list.id.clone(),
+                            member: !member,
+                        });
+                    }
+                }
+            });
+            if !synced.is_empty() && !app.labels.is_empty() {
+                widgets::menu_separator(ui, palette);
+            }
             let labels: Vec<(String, String, bool)> = app
                 .labels
                 .iter()

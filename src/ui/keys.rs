@@ -29,6 +29,20 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let editing_text = ctx.text_edit_focused();
+    if app.page == Page::Status
+        && app.selected_status.is_some()
+        && app.dialog.is_none()
+        && !egui::Popup::is_any_open(ctx)
+        && !editing_text
+    {
+        let steps = ctx.input_mut(|input| {
+            i32::from(take_plain(input, Key::ArrowRight))
+                - i32::from(take_plain(input, Key::ArrowLeft))
+        });
+        if steps != 0 {
+            app.actions.push(Action::StepStatus(steps));
+        }
+    }
     let find = find_action(app);
     let archive = archive_action(app);
     let next_account = next_account_action(app);
@@ -150,6 +164,9 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             match take_destination(input) {
                 Some(1) => actions.extend(super::rail::Destination::Chats.actions(app)),
                 Some(2) => actions.extend(super::rail::Destination::Calls.actions(app)),
+                Some(3) => actions.extend(super::rail::Destination::Channels.actions(app)),
+                Some(4) => actions.extend(super::rail::Destination::Communities.actions(app)),
+                Some(5) => actions.extend(super::rail::Destination::Status.actions(app)),
                 _ => {}
             }
         }
@@ -263,6 +280,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             // Taken here, the key never reaches the selection bar, and
             // would otherwise fall through to closing the chat.
             actions.push(Action::CancelSelection);
+        } else if app.selected_chats.is_some() {
+            actions.push(Action::ToggleChatSelection);
         } else if app.show_starred {
             actions.push(Action::ToggleStarred);
         } else if app.chat_search_visible() && app.chat_search_calendar {
@@ -317,7 +336,16 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             // A narrow window shows the picked call's chat over the history:
             // Escape goes back to it, as the chat's Back does.
             actions.push(Action::CloseChat);
-        } else if app.page == Page::Settings || app.page == Page::Calls {
+        } else if app.page == Page::Communities && app.current_chat().is_some() {
+            actions.push(Action::CloseChat);
+        } else if app.page == Page::Status && app.status_privacy_open {
+            actions.push(Action::ShowStatusPrivacy(false));
+        } else if app.page == Page::Status && app.selected_status.is_some() {
+            actions.push(Action::CloseStatus);
+        } else if matches!(
+            app.page,
+            Page::Settings | Page::Calls | Page::Status | Page::Communities
+        ) {
             actions.push(Action::Open(Page::Chats));
         } else if search_focused || !app.search.is_empty() {
             if !app.search.is_empty() {
@@ -522,7 +550,7 @@ fn message_keys(app: &mut App, ctx: &egui::Context, chat: &str, id: &str) -> Vec
                 actions.push(Action::Reply(id.to_owned()));
                 actions.push(Action::FocusComposer);
             }
-        } else if let Some(quoted) = &message.quoted
+        } else if let Some(quoted) = message.quoted.as_ref().filter(|quote| !quote.id.is_empty())
             && take_plain_once(input, Key::G)
         {
             // The quote's jump: the list moves to the replied message, once
@@ -631,6 +659,9 @@ fn take_destination(input: &mut egui::InputState) -> Option<u8> {
             destination = match physical_key.unwrap_or(*key) {
                 Key::Num1 => Some(1),
                 Key::Num2 => Some(2),
+                Key::Num3 => Some(3),
+                Key::Num4 => Some(4),
+                Key::Num5 => Some(5),
                 _ => None,
             };
             return destination.is_none();
@@ -1087,6 +1118,9 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+1..9", "Open a chat by its position in the chat list"),
     ("Ctrl+Shift+1", "Chats"),
     ("Ctrl+Shift+2", "Calls"),
+    ("Ctrl+Shift+3", "Channels"),
+    ("Ctrl+Shift+4", "Communities"),
+    ("Ctrl+Shift+5", "Status"),
     ("↑", "Edit the previous message (when the input is empty)"),
     ("Enter", "Send (Shift+Enter for a new line)"),
     (

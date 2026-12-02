@@ -843,6 +843,8 @@ pub struct AccountSettings {
     /// The chip the Calls page last showed, as
     /// [`crate::model::CallFilter::key`] writes it; `None` shows every call.
     pub call_filter: Option<String>,
+    /// Newest call displayed for this account, in Unix seconds.
+    pub calls_seen_through: i64,
 }
 
 impl Default for AccountSettings {
@@ -859,6 +861,7 @@ impl Default for AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
+            calls_seen_through: 0,
         }
     }
 }
@@ -877,6 +880,7 @@ impl AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
+            calls_seen_through: 0,
         }
     }
 
