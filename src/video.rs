@@ -13,7 +13,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
@@ -1080,7 +1080,11 @@ fn spawn_decoder(path: &Path, from: Duration, side: u32, waker: Waker) -> Receiv
         .spawn(move || {
             // A decoder panic reports the video as unsupported.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                decode(&path, from, side, &sender, &waker)
+                decode(&path, from, side, &mut |delivery| {
+                    let sent = sender.send(delivery).is_ok();
+                    waker.wake();
+                    sent
+                })
             }))
             .unwrap_or_else(|_| Err("the decoder stopped".to_owned()));
             let last = match outcome {
@@ -1251,8 +1255,7 @@ fn decode(
     path: &Path,
     from: Duration,
     side: u32,
-    frames: &SyncSender<Delivery>,
-    waker: &Waker,
+    emit: &mut dyn FnMut(Delivery) -> bool,
 ) -> Result<(), String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
@@ -1285,10 +1288,9 @@ fn decode(
             },
         )
     };
-    if frames.send(Delivery::Length(mp4.duration())).is_err() {
+    if !emit(Delivery::Length(mp4.duration())) {
         return Ok(());
     }
-    waker.wake();
     // Flushing after every packet, the default, breaks streams with
     // B-frames: the decoder then gives up at the first one. Reordered frames
     // come out on their own and the rest with `flush_remaining`.
@@ -1308,8 +1310,7 @@ fn decode(
         turns,
         side,
         held: None,
-        frames,
-        waker,
+        emit,
     };
     for sample_id in timeline.first_sample(from)..=count {
         let Ok(Some(sample)) = mp4.read_sample(track_id, sample_id) else {
@@ -1336,9 +1337,43 @@ fn decode(
     }
     // A seek past the last frame still shows that frame.
     if let Some(image) = output.held.take() {
-        let _ = frames.send(Delivery::Frame(from, image));
+        (output.emit)(Delivery::Frame(from, image));
     }
     Ok(())
+}
+
+/// Samples a short clip using the same decoder and orientation as video playback.
+pub(crate) fn sticker_frames(
+    path: &Path,
+    side: u32,
+    limit: Duration,
+    mut frame: impl FnMut(Duration, ColorImage) -> bool,
+) -> Result<Duration, String> {
+    let mut end = limit;
+    decode(path, Duration::ZERO, side, &mut |delivery| match delivery {
+        Delivery::Length(duration) => {
+            end = end.min(duration);
+            true
+        }
+        Delivery::Frame(at, image) => at < end && frame(at, image),
+        _ => true,
+    })?;
+    Ok(end)
+}
+
+/// Converts a clip's original audio, if any, into the app's Ogg/Opus format.
+pub(crate) fn sticker_sound(path: &Path, duration: Duration) -> Result<Option<Vec<u8>>, String> {
+    if sound_codec(path).is_none() {
+        return Ok(None);
+    }
+    let source = AacTrack::open(path, Duration::ZERO)
+        .map_err(|error| format!("Could not read the video's audio: {error}"))?;
+    let channels = source.channels.get();
+    let rate = source.rate.get();
+    let samples = (duration.as_secs_f64() * f64::from(rate)) as usize * usize::from(channels);
+    let pcm: Vec<f32> = source.take(samples).collect();
+    let mono = crate::voice::mono_at_rate(&pcm, channels, rate);
+    crate::voice::encode(&mono).map(Some)
 }
 
 /// Frames this close before a seek target are converted, so the picture
@@ -1354,8 +1389,7 @@ struct Output<'a> {
     /// The newest frame before `from`, which shows at `from` until the next
     /// frame is due.
     held: Option<ColorImage>,
-    frames: &'a SyncSender<Delivery>,
-    waker: &'a Waker,
+    emit: &'a mut dyn FnMut(Delivery) -> bool,
 }
 
 impl Output<'_> {
@@ -1370,16 +1404,14 @@ impl Output<'_> {
         }
         if let Some(image) = self.held.take()
             && at > self.from
-            && self.frames.send(Delivery::Frame(self.from, image)).is_err()
+            && !(self.emit)(Delivery::Frame(self.from, image))
         {
             return false;
         }
         let Some(image) = picture(yuv, self.turns, self.side) else {
             return true;
         };
-        let sent = self.frames.send(Delivery::Frame(at, image)).is_ok();
-        self.waker.wake();
-        sent
+        (self.emit)(Delivery::Frame(at, image))
     }
 }
 
@@ -1529,7 +1561,9 @@ mod tests {
 
     fn collect(path: &Path, from: Duration) -> Vec<Delivery> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1024);
-        let outcome = decode(path, from, MAX_SIDE, &sender, &Waker::default());
+        let outcome = decode(path, from, MAX_SIDE, &mut |delivery| {
+            sender.send(delivery).is_ok()
+        });
         if let Err(reason) = outcome {
             sender.send(Delivery::Unsupported(reason)).unwrap();
         }

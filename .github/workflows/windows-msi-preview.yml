@@ -1,0 +1,97 @@
+name: Windows MSI preview
+
+# Build only the dedicated branch on Dzik's fork. The release workflow owns tags.
+on:
+  push:
+    branches:
+      - feat/windows-msi-preview
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-msi-preview
+  cancel-in-progress: true
+
+env:
+  TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  verify:
+    if: github.repository == 'lorddzik/zapfast' && github.event.deleted == false
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Run local fixture tests for reactions and notifications
+        shell: pwsh
+        run: |
+          rustup target add $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --target $env:TARGET --lib --features demo -- --format pretty --color never reaction notif app_lock_tests blocklist privacy_ready |
+            Tee-Object -Variable results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # A filter with no matches also passes on a branch missing the feature.
+          foreach ($test in @(
+            'backend::worker::receipt_tests::only_new_live_reactions_from_others_to_our_messages_notify',
+            'app::app_lock_tests::a_reaction_notifies_for_an_old_message_without_making_it_unread',
+            'app::app_lock_tests::our_reaction_is_dispatched_once_without_a_local_notification'
+          )) {
+            if ($results -notcontains "test $test ... ok") { throw "Required test did not pass: $test" }
+          }
+
+  installer:
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build the release binary without demo features
+        shell: pwsh
+        run: |
+          rustup target add $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target $env:TARGET --bin zapfast
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1.335.0
+        with:
+          ruby-version: '4.0'
+      - name: Create unsigned x64 installer and checksum
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'wix-tools'
+          dotnet tool install wix --tool-path $tools --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:Path = "$tools;$env:Path"
+          wix extension add --global WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq 'zapfast').version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric ZapFast version' }
+          $rev = $env:GITHUB_SHA.Substring(0, 12)
+          $name = "zapfast-v$version-preview-$rev-x86_64.msi"
+          $payload = Join-Path $env:RUNNER_TEMP 'zapfast-input'
+          New-Item -ItemType Directory -Path $payload, 'preview' | Out-Null
+          Copy-Item -LiteralPath "target/$env:TARGET/release/zapfast.exe", 'README.md', 'LICENSE',
+            'THIRD-PARTY-NOTICES.md', 'packaging/windows/zapfast-installer.txt' -Destination $payload
+
+          # Use the project's WiX recipe directly, without signing or publishing.
+          ruby packaging/windows/msi.rb $payload "preview/$name" $version x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -LiteralPath "preview/$name" -Algorithm SHA256).Hash
+          "$hash  $name" | Set-Content -LiteralPath "preview/$name.sha256" -Encoding ascii
+          "Unsigned preview for $env:GITHUB_SHA — SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: zapfast-windows-x64-${{ github.sha }}
+          path: |
+            preview/*.msi
+            preview/*.msi.sha256
+          if-no-files-found: error
+          retention-days: 7

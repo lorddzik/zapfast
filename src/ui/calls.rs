@@ -58,22 +58,10 @@ impl Entry {
     /// went, the camera what it carried, and a call that never connected has
     /// the missed or the slashed handset.
     pub fn icon(&self) -> Icon {
-        match self.status {
-            CallStatus::Missed | CallStatus::NoAnswer => Icon::PhoneMissed,
-            CallStatus::Declined
-            | CallStatus::DeclinedElsewhere
-            | CallStatus::Busy
-            | CallStatus::Failed
-            | CallStatus::ConnectionLost => Icon::PhoneOff,
-            CallStatus::Answered | CallStatus::AnsweredElsewhere => {
-                if self.video {
-                    Icon::Video
-                } else if self.from_me {
-                    Icon::PhoneOutgoing
-                } else {
-                    Icon::PhoneIncoming
-                }
-            }
+        if self.video && !self.status.is_bad() {
+            Icon::Video
+        } else {
+            self.direction_icon()
         }
     }
 
@@ -85,13 +73,7 @@ impl Entry {
     /// The history's glyph: which way the call went, and a missed call's
     /// own. What it carried shows in its title and its call-back button.
     pub fn direction_icon(&self) -> Icon {
-        if self.missed() {
-            Icon::PhoneMissed
-        } else if self.from_me {
-            Icon::PhoneOutgoing
-        } else {
-            Icon::PhoneIncoming
-        }
+        direction_icon(self.from_me, self.status)
     }
 
     /// What the call was: "Missed voice call", "Video call", "Group voice call".
@@ -126,6 +108,15 @@ impl Entry {
             CallStatus::ConnectionLost => gettext(locale, "Connection lost"),
         };
         Some(text.into_owned())
+    }
+}
+
+pub(super) fn direction_icon(from_me: bool, status: CallStatus) -> Icon {
+    match status {
+        CallStatus::Missed | CallStatus::NoAnswer => Icon::PhoneMissed,
+        CallStatus::Answered | CallStatus::AnsweredElsewhere if from_me => Icon::PhoneOutgoing,
+        CallStatus::Answered | CallStatus::AnsweredElsewhere => Icon::PhoneIncoming,
+        _ => Icon::PhoneOff,
     }
 }
 

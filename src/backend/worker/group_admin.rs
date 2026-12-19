@@ -437,6 +437,16 @@ pub(super) fn settings_of(
         members_add: metadata.member_add_mode == Some(MemberAddMode::AllMemberAdd),
         approval: metadata.membership_approval,
         members_share_link: metadata.member_link_mode == Some(MemberLinkMode::AllMemberLink),
+        creator: metadata
+            .creator_pn
+            .as_ref()
+            .or(metadata.creator.as_ref())
+            .map(|jid| new_group::canonical_jid(jid, lids)),
+        created_at: metadata
+            .creation_time
+            .and_then(|at| i64::try_from(at).ok())
+            .filter(|&at| at > 0),
+        member_tags_enabled: Some(metadata.participant_label_enabled),
         ..GroupSettings::default()
     };
     for participant in &metadata.participants {
@@ -574,6 +584,9 @@ mod tests {
         metadata.membership_approval = true;
         metadata.member_add_mode = Some(MemberAddMode::AllMemberAdd);
         metadata.member_link_mode = Some(MemberLinkMode::AdminLink);
+        metadata.creator = Some("900@lid".parse().unwrap());
+        metadata.creation_time = Some(1_700_000_000);
+        metadata.participant_label_enabled = true;
         let mut creator = GroupParticipant::new("900@lid".parse().unwrap());
         creator.participant_type = ParticipantType::SuperAdmin;
         let mut admin = GroupParticipant::new("200@lid".parse().unwrap());
@@ -591,6 +604,9 @@ mod tests {
                 members_share_link: false,
                 admins: vec!["15550000003@s.whatsapp.net".into(), ADA.into()],
                 super_admins: vec!["15550000003@s.whatsapp.net".into()],
+                creator: Some("15550000003@s.whatsapp.net".into()),
+                created_at: Some(1_700_000_000),
+                member_tags_enabled: Some(true),
             }
         );
         // Unsaid modes are WhatsApp's default: admins only.

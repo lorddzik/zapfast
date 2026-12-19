@@ -1,63 +1,84 @@
-//! Crops and turns a staged picture over the whole window, before it is sent.
+//! Edits a staged photo before it is sent.
+
+use std::sync::Arc;
 
 use egui::{Align, Color32, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use super::widgets;
 use crate::app::{App, Pending};
-use crate::model::{Action, CropEdge, PictureCrop, PictureSource};
-use crate::theme::{self, Icon};
+use crate::i18n::gettext;
+use crate::model::{
+    Action, CropEdge, PictureCrop, PictureEdit, PictureMark, PictureSource, picture_mark_width,
+};
+use crate::theme::{self, Icon, Palette};
 
-/// Room left around the cropper, in points.
-const MARGIN: f32 = 28.0;
-/// Height of the row of controls above and below the picture.
-const BAR: f32 = 44.0;
-/// Side of a corner or edge handle, in points.
 const HANDLE: f32 = 13.0;
-/// How far around a handle a drag still counts as gripping it.
 const GRIP: f32 = 22.0;
-/// The crop's border, in points.
 const BORDER: f32 = 2.0;
-/// The round button that keeps the crop, like the composer's send button.
-const KEEP: f32 = 36.0;
+const KEEP: f32 = 34.0;
 
-/// A change asked for by the controls under the picture. It is recorded while
-/// the window is drawn and applied afterwards, so the edit is not consumed
-/// from inside the closure that borrows it.
-#[derive(Clone, Copy)]
-enum Change {
-    Reset,
-    Turn { clockwise: bool },
+const COLORS: [([u8; 3], &str); 4] = [
+    ([239, 72, 75], "Red"),
+    ([250, 202, 76], "Yellow"),
+    ([55, 144, 255], "Blue"),
+    ([255, 255, 255], "White"),
+];
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tool {
+    #[default]
+    Crop,
+    Pen,
+    Box,
 }
 
-/// The cropper's layer.
+#[derive(Clone, Default)]
+struct History {
+    undo: Vec<PictureEdit>,
+    redo: Vec<PictureEdit>,
+    crop_start: Option<PictureEdit>,
+    mark: Option<PictureMark>,
+    tool: Tool,
+    color: usize,
+}
+
+impl History {
+    fn record(&mut self, previous: PictureEdit) {
+        if self.undo.len() == 32 {
+            self.undo.remove(0);
+        }
+        self.undo.push(previous);
+        self.redo.clear();
+    }
+}
+
 pub(crate) fn area_id() -> egui::Id {
     egui::Id::unique("picture-editor")
 }
 
-/// Where the cropper notes its "Keep this crop" button, which focus enters
-/// on when the keys or a screen reader opened it.
 pub(crate) fn keep_note_id() -> egui::Id {
     egui::Id::unique("picture-editor-keep")
 }
 
-/// Draws the cropper over the whole window and records whatever its controls
-/// asked for. The staged picture is left alone until the crop is kept.
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(mut edit) = app.picture_edit.clone() else {
         return;
     };
     let palette = app.palette;
     let locale = app.locale;
-    // Captured before the edit is borrowed mutably, so the closure does not
-    // need the whole app.
-    let source = edit.source.clone();
     let pasted = pasted_texture(app, ctx, &edit);
-    let screen = ctx.content_rect();
+    let viewport = ctx.content_rect();
+    let screen = app
+        .staged_at(edit.target)
+        .and_then(|_| super::attachment_preview::editor_rect(ctx, edit.target))
+        .map(|rect| rect.intersect(viewport))
+        .filter(|rect| rect.height() >= 180.0 && rect.width() >= 210.0)
+        .unwrap_or(viewport);
+    let history_id = area_id().with(edit.target);
+    let mut history = ctx
+        .data_mut(|data| data.remove_temp::<History>(history_id))
+        .unwrap_or_default();
     let mut actions = Vec::new();
-    let mut change = None;
-    // It covers the window, so it keeps the keyboard as the viewer does:
-    // Tab walks its own controls, never the chat hidden under it. The
-    // pointer already met only the cropper.
     ctx.memory_mut(|memory| {
         memory.set_modal_layer(egui::LayerId::new(egui::Order::Foreground, area_id()));
     });
@@ -65,144 +86,322 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
             let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
-            // The window takes the theme's own colour, so the controls on it
-            // read in a light theme as in a dark one.
             ui.painter().rect_filled(rect, 0.0, palette.window);
-            let room = rect.shrink(MARGIN);
-            let top = Rect::from_min_size(room.min, vec2(room.width(), BAR));
-            let bottom =
-                Rect::from_min_size(pos2(room.min.x, room.max.y - BAR), vec2(room.width(), BAR));
-            let (wide, tall) = edit.displayed_size();
-            let inner =
-                Rect::from_min_max(pos2(room.min.x, top.max.y), pos2(room.max.x, bottom.min.y));
-            let picture = fitted(vec2(wide as f32, tall as f32), inner);
-            let scale = picture.width() / wide.max(1) as f32;
-            if let Some(id) = texture(ui, &source, pasted.as_ref(), picture.size()) {
-                paint_turned(ui, id, picture, edit.turns);
-            }
-            // The region is kept in the picture's pixels, so a drag is turned
-            // into pixels before it is applied.
-            let moving = ui.interact(
-                to_screen(edit.crop, picture, scale),
-                ui.scope_id().with("crop-inside"),
-                // `Sense::DRAG` is not focusable: a drag needs the pointer,
-                // and a focusable area is a nameless Tab stop.
-                Sense::DRAG,
-            );
-            if moving.dragged() {
-                let delta = moving.drag_delta() / scale;
-                edit.crop = edit.crop.drag(
-                    CropEdge::Inside,
-                    delta.x.round() as i64,
-                    delta.y.round() as i64,
-                    wide,
-                    tall,
-                );
-            }
-            for (edge, at) in handles(to_screen(edit.crop, picture, scale)) {
-                let grip = Rect::from_center_size(at, Vec2::splat(GRIP));
-                let response = ui
-                    .interact(
-                        grip,
-                        ui.scope_id().with(("crop-edge", edge as u8)),
-                        Sense::DRAG,
-                    )
-                    .on_hover_cursor(cursor(edge));
-                if response.dragged() {
-                    let delta = response.drag_delta() / scale;
-                    edit.crop = edit.crop.drag(
-                        edge,
-                        delta.x.round() as i64,
-                        delta.y.round() as i64,
-                        wide,
-                        tall,
-                    );
-                }
-            }
-            shade_outside(ui, palette, picture, to_screen(edit.crop, picture, scale));
+            let room = rect.shrink2(vec2(12.0, 8.0));
+            let top = Rect::from_min_size(room.min, vec2(room.width(), 40.0));
+            let tools =
+                Rect::from_min_size(pos2(room.left(), top.bottom()), vec2(room.width(), 42.0));
+            ui.painter()
+                .hline(tools.x_range(), tools.bottom(), (1.0, palette.outline));
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(top)
-                    .layout(Layout::right_to_left(Align::Center)),
+                    .layout(Layout::left_to_right(Align::Center)),
                 |ui| {
-                    let close = crate::i18n::gettext(locale, "Cancel (Esc)");
-                    if theme::icon_button(
-                        ui,
-                        Icon::X,
-                        18.0,
-                        palette.secondary,
-                        palette.text,
-                        &close,
-                    )
-                    .clicked()
-                    {
+                    if button(ui, &palette, Icon::X, &gettext(locale, "Cancel (Esc)")) {
                         actions.push(Action::CancelPictureEdit);
                     }
-                    let keep = crate::i18n::gettext(locale, "Keep this crop");
-                    let kept = theme::circle_button(
-                        ui,
-                        Icon::Check,
-                        KEEP,
-                        palette.accent,
-                        palette.accent_hover,
-                        palette.on_accent,
-                        &keep,
-                    );
-                    ui.ctx()
-                        .data_mut(|data| data.insert_temp(keep_note_id(), kept.id));
-                    if kept.clicked() {
-                        actions.push(Action::ApplyPictureEdit);
+                    if ui
+                        .add_enabled_ui(!history.undo.is_empty(), |ui| {
+                            theme::soft_button(ui, &palette, None, &gettext(locale, "Undo"), false)
+                        })
+                        .inner
+                        .clicked()
+                        && let Some(previous) = history.undo.pop()
+                    {
+                        history.redo.push(std::mem::replace(&mut edit, previous));
                     }
+                    if ui
+                        .add_enabled_ui(!history.redo.is_empty(), |ui| {
+                            theme::soft_button(ui, &palette, None, &gettext(locale, "Redo"), false)
+                        })
+                        .inner
+                        .clicked()
+                        && let Some(next) = history.redo.pop()
+                    {
+                        history.undo.push(std::mem::replace(&mut edit, next));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let kept = theme::circle_button(
+                            ui,
+                            Icon::Check,
+                            KEEP,
+                            palette.accent,
+                            palette.accent_hover,
+                            palette.on_accent,
+                            &gettext(
+                                locale,
+                                if history.tool == Tool::Crop {
+                                    "Keep this crop"
+                                } else {
+                                    "Apply photo edits"
+                                },
+                            ),
+                        );
+                        ctx.data_mut(|data| data.insert_temp(keep_note_id(), kept.id));
+                        if kept.clicked() {
+                            actions.push(Action::ApplyPictureEdit);
+                        }
+                    });
                 },
             );
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(bottom)
-                    .layout(Layout::right_to_left(Align::Center)),
-                |ui| {
-                    let reset = crate::i18n::gettext(locale, "Reset");
-                    if theme::pill_button(ui, &palette, &reset, false).clicked() {
-                        change = Some(Change::Reset);
-                    }
-                    let right = crate::i18n::gettext(locale, "Turn right");
-                    if theme::icon_button(
-                        ui,
-                        Icon::RotateRight,
-                        18.0,
-                        palette.secondary,
-                        palette.text,
-                        &right,
-                    )
-                    .clicked()
-                    {
-                        change = Some(Change::Turn { clockwise: true });
-                    }
-                    let left = crate::i18n::gettext(locale, "Turn left");
-                    if theme::icon_button(
-                        ui,
-                        Icon::RotateLeft,
-                        18.0,
-                        palette.secondary,
-                        palette.text,
-                        &left,
-                    )
-                    .clicked()
-                    {
-                        change = Some(Change::Turn { clockwise: false });
-                    }
-                },
-            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(tools), |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("picture-tools")
+                    .max_height(40.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            for (kind, symbol, label) in [
+                                (Tool::Crop, Icon::Maximize, "Crop"),
+                                (Tool::Pen, Icon::Pencil, "Draw"),
+                                (Tool::Box, Icon::Rectangle, "Draw a rectangle"),
+                            ] {
+                                let tint = if history.tool == kind {
+                                    palette.accent
+                                } else {
+                                    palette.secondary
+                                };
+                                let label = gettext(locale, label);
+                                let tool = theme::icon_button(
+                                    ui,
+                                    symbol,
+                                    19.0,
+                                    tint,
+                                    palette.text,
+                                    &label,
+                                );
+                                tool.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::Role::Button,
+                                        true,
+                                        history.tool == kind,
+                                        &label,
+                                    )
+                                });
+                                if tool.clicked() {
+                                    history.tool = kind;
+                                }
+                            }
+                            ui.separator();
+                            if history.tool == Tool::Crop {
+                                for (clockwise, symbol, label) in [
+                                    (false, Icon::RotateLeft, "Turn left"),
+                                    (true, Icon::RotateRight, "Turn right"),
+                                ] {
+                                    if button(ui, &palette, symbol, &gettext(locale, label)) {
+                                        history.record(edit.clone());
+                                        edit = edit.clone().turned(clockwise);
+                                    }
+                                }
+                                if theme::soft_button(
+                                    ui,
+                                    &palette,
+                                    None,
+                                    &gettext(locale, "Reset"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    history.record(edit.clone());
+                                    edit = edit.clone().reset();
+                                }
+                            } else {
+                                for (index, (rgb, label)) in COLORS.into_iter().enumerate() {
+                                    let (rect, color) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                    let label = gettext(locale, label);
+                                    let selected = history.color == index;
+                                    color.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::Role::Button,
+                                            true,
+                                            selected,
+                                            &label,
+                                        )
+                                    });
+                                    theme::focus_outline(ui, color.id, rect, 12.0);
+                                    ui.painter().circle_filled(
+                                        rect.center(),
+                                        8.0,
+                                        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                                    );
+                                    if selected {
+                                        ui.painter().circle_stroke(
+                                            rect.center(),
+                                            11.0,
+                                            (1.0, palette.text),
+                                        );
+                                    }
+                                    if color.on_hover_text(label).clicked() {
+                                        history.color = index;
+                                    }
+                                }
+                            }
+                        });
+                    });
+            });
+            let inner = Rect::from_min_max(pos2(room.left(), tools.bottom() + 8.0), room.max);
+            if inner.is_positive() {
+                draw_picture(
+                    ui,
+                    &mut edit,
+                    &mut history,
+                    &palette,
+                    pasted.as_ref(),
+                    inner,
+                );
+            }
         });
-    match change {
-        Some(Change::Reset) => edit = edit.reset(),
-        Some(Change::Turn { clockwise }) => edit = edit.turned(clockwise),
-        None => {}
+    let closing =
+        |action: &Action| matches!(action, Action::CancelPictureEdit | Action::ApplyPictureEdit);
+    if !actions.iter().chain(app.actions.iter()).any(closing) {
+        ctx.data_mut(|data| data.insert_temp(history_id, history));
     }
     app.picture_edit = Some(edit);
     app.actions.extend(actions);
 }
 
+fn button(ui: &mut egui::Ui, palette: &Palette, icon: Icon, label: &str) -> bool {
+    theme::icon_button(ui, icon, 19.0, palette.secondary, palette.text, label).clicked()
+}
+
+fn draw_picture(
+    ui: &mut egui::Ui,
+    edit: &mut PictureEdit,
+    history: &mut History,
+    palette: &Palette,
+    pasted: Option<&egui::TextureHandle>,
+    inner: Rect,
+) {
+    let (wide, tall) = edit.displayed_size();
+    let picture = fitted(vec2(wide as f32, tall as f32), inner);
+    let scale = picture.width() / wide.max(1) as f32;
+    if let Some(id) = texture(ui, &edit.source, pasted, picture.size()) {
+        paint_turned(ui, id, picture, edit.turns);
+    }
+    match history.tool {
+        Tool::Crop => crop_controls(ui, edit, history, picture, scale),
+        Tool::Pen | Tool::Box => mark_controls(ui, edit, history, picture),
+    }
+    let width = (picture_mark_width(edit.width as f32, edit.height as f32) * scale).max(1.0);
+    for mark in edit.marks.iter().chain(history.mark.iter()) {
+        let [r, g, b] = mark.color;
+        let color = Color32::from_rgb(r, g, b);
+        let points = mark
+            .points
+            .iter()
+            .map(|&source| {
+                let [x, y] = turn_point(source, edit.turns);
+                picture.min + vec2(x * picture.width(), y * picture.height())
+            })
+            .collect::<Vec<_>>();
+        ui.painter()
+            .with_clip_rect(picture)
+            .add(egui::Shape::line(points, Stroke::new(width, color)));
+    }
+    let crop = to_screen(edit.crop, picture, scale);
+    if history.tool == Tool::Crop || edit.crop != PictureCrop::full(wide, tall) {
+        shade_outside(ui, *palette, picture, crop);
+    }
+}
+
+fn crop_controls(
+    ui: &egui::Ui,
+    edit: &mut PictureEdit,
+    history: &mut History,
+    picture: Rect,
+    scale: f32,
+) {
+    let crop = to_screen(edit.crop, picture, scale);
+    let moving = ui.interact(crop, ui.scope_id().with("crop-inside"), Sense::DRAG);
+    let responses = handles(crop).map(|(edge, at)| {
+        let grip = Rect::from_center_size(at, Vec2::splat(GRIP));
+        let response = ui
+            .interact(
+                grip,
+                ui.scope_id().with(("crop-edge", edge as u8)),
+                Sense::DRAG,
+            )
+            .on_hover_cursor(cursor(edge));
+        (edge, response)
+    });
+    let (wide, tall) = edit.displayed_size();
+    for (edge, response) in std::iter::once((CropEdge::Inside, moving)).chain(responses) {
+        if response.drag_started() {
+            history.crop_start = Some(edit.clone());
+        }
+        if response.dragged() {
+            let delta = response.drag_delta() / scale;
+            edit.crop = edit.crop.drag(
+                edge,
+                delta.x.round() as i64,
+                delta.y.round() as i64,
+                wide,
+                tall,
+            );
+        }
+        if response.drag_stopped()
+            && let Some(previous) = history.crop_start.take()
+            && previous.crop != edit.crop
+        {
+            history.record(previous);
+        }
+    }
+}
+
+fn mark_controls(ui: &egui::Ui, edit: &mut PictureEdit, history: &mut History, picture: Rect) {
+    let response = ui
+        .interact(picture, ui.scope_id().with("draw-picture"), Sense::DRAG)
+        .on_hover_cursor(egui::CursorIcon::Crosshair);
+    let normalized = |point: Pos2| {
+        let local = (point - picture.min) / picture.size();
+        turn_point(
+            [local.x.clamp(0.0, 1.0), local.y.clamp(0.0, 1.0)],
+            (4 - edit.turns) % 4,
+        )
+    };
+    if response.drag_started()
+        && let Some(start) = ui.input(|input| input.pointer.press_origin())
+    {
+        history.mark = Some(PictureMark {
+            points: vec![normalized(start)],
+            color: COLORS[history.color].0,
+        });
+    }
+    if (response.dragged() || response.drag_stopped())
+        && let Some(mark) = &mut history.mark
+        && let Some(point) = response.interact_pointer_pos()
+    {
+        let current = normalized(point);
+        if history.tool == Tool::Box {
+            let [x, y] = mark.points[0];
+            let [right, bottom] = current;
+            mark.points.truncate(1);
+            mark.points
+                .extend([[right, y], [right, bottom], [x, bottom], [x, y]]);
+        } else if mark.points.len() < 4096 && mark.points.last() != Some(&current) {
+            mark.points.push(current);
+        }
+    }
+    if response.drag_stopped()
+        && let Some(mark) = history.mark.take()
+        && mark.points.len() > 1
+    {
+        history.record(edit.clone());
+        Arc::make_mut(&mut edit.marks).push(mark);
+    }
+}
+
+fn turn_point([x, y]: [f32; 2], turns: u8) -> [f32; 2] {
+    match turns % 4 {
+        1 => [1.0 - y, x],
+        2 => [1.0 - x, 1.0 - y],
+        3 => [y, 1.0 - x],
+        _ => [x, y],
+    }
+}
 /// The largest rectangle of `shape`'s proportions centred in `room`.
 fn fitted(shape: Vec2, room: Rect) -> Rect {
     let scale = (room.width() / shape.x.max(1.0)).min(room.height() / shape.y.max(1.0));

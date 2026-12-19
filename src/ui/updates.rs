@@ -138,8 +138,8 @@ pub fn row_id(sender: &str) -> egui::Id {
 /// The list pane under the header: one row per poster.
 pub fn list(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    schedule_expiry(ui.ctx(), &app.statuses);
-    let groups = grouped(&app.statuses);
+    schedule_expiry(ui.ctx(), &app.update_posts);
+    let groups = grouped(&app.update_posts);
     let mut actions = Vec::new();
     // The rows start right under the header, as the chat header's line.
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -310,7 +310,7 @@ const RING_GAP: f32 = 2.0;
 
 /// The pane beside the list: the viewer, the composer, or what Updates is.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    schedule_expiry(ui.ctx(), &app.statuses);
+    schedule_expiry(ui.ctx(), &app.update_posts);
     // The header and the body meet with no gap: the body keeps its own room.
     ui.spacing_mut().item_spacing.y = 0.0;
     if app.status_composing {
@@ -454,7 +454,7 @@ pub(crate) fn card_rect_id() -> egui::Id {
 fn viewer(app: &mut App, ui: &mut egui::Ui, sender: &str) {
     let palette = app.palette;
     let locale = app.locale;
-    let groups = grouped(&app.statuses);
+    let groups = grouped(&app.update_posts);
     let Some(group) = groups
         .into_iter()
         .find(|group| group.sender == sender && !group.statuses.is_empty())
@@ -950,7 +950,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
     if header(app, ui, None, gettext(locale, "New status").as_ref(), None) {
-        app.actions.push(Action::ComposeStatus);
+        app.actions.push(Action::ComposeUpdateStatus);
     }
     let posting = app.status_posting.is_some();
     let mut actions = Vec::new();

@@ -120,21 +120,11 @@ pub fn respond(app: &mut App) {
                     Err(error) => app.toast_error(error),
                 }
             }
-            Command::ApplyPictureEdit {
-                target,
-                source,
-                width,
-                height,
-                crop,
-                turns,
-            } => {
+            Command::ApplyPictureEdit(edit) => {
                 // The same work the worker would do, on this thread instead.
+                let target = edit.target;
                 let written = crate::backend::picture_edit::write(
-                    &source,
-                    width,
-                    height,
-                    crop,
-                    turns,
+                    &edit,
                     &app.dirs.media_cache_dir().join("edited"),
                 );
                 match written {
@@ -408,6 +398,8 @@ pub(super) fn append(app: &mut App, row: Message) {
     if let Some(chat) = app.chats.iter_mut().find(|chat| chat.id == row.chat) {
         chat.last_activity = row.timestamp;
         chat.last = Some(LastMessage {
+            call: row.content.call_status(),
+            attachment: row.content.attachment_preview(),
             labelled: row.content.labelled(),
             from_me: row.from_me,
             sender: row.sender.clone(),

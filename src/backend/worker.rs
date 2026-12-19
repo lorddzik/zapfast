@@ -39,6 +39,7 @@ use whatsapp_rust::waproto::protobuf::Message as _;
 use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
 
 mod archive_chats;
+mod attachments;
 mod blocking;
 mod bot_names;
 mod bot_replies;
@@ -46,12 +47,17 @@ mod calls;
 #[cfg(test)]
 mod catch_up_bench;
 mod channel_pictures;
+mod channels;
 mod chat_export;
+mod chat_lists;
+mod communities;
 mod contact_names;
 mod device_store;
 mod disappearing;
 mod download_folders;
 mod early_events;
+mod member_tags;
+mod status;
 use early_events::WaitingReaction;
 mod favorite_chats;
 mod group_admin;
@@ -148,6 +154,15 @@ fn sticker_failure(locale: crate::i18n::Locale, failure: &str) -> String {
         "This picture could not be read" => {
             crate::i18n::gettext(locale, "This picture could not be read")
         }
+        "Could not read a frame from this video" => {
+            crate::i18n::gettext(locale, "Could not read a frame from this video")
+        }
+        "This video could not fit within the 500 KB animated sticker limit" => {
+            crate::i18n::gettext(
+                locale,
+                "This video could not fit within the 500 KB animated sticker limit",
+            )
+        }
         "A pack needs a name" => crate::i18n::gettext(locale, "A pack needs a name"),
         "Missing pack_id. Copy the full signal.art link" => {
             crate::i18n::gettext(locale, "Missing pack_id. Copy the full signal.art link")
@@ -188,6 +203,10 @@ fn sticker_failure(locale: crate::i18n::Locale, failure: &str) -> String {
         }
         // Around the system's or WhatsApp's own words.
         written => {
+            if let Some(rest) = written.strip_prefix("Choose an H.264 video: ") {
+                return crate::i18n::gettext(locale, "Choose an H.264 video: {error}")
+                    .replace("{error}", rest);
+            }
             if let Some(rest) = written.strip_prefix("This picture could not be read: ") {
                 return crate::i18n::gettext(locale, "This picture could not be read: {error}")
                     .replace("{error}", rest);
@@ -889,6 +908,10 @@ fn discard_attachment_staging(dir: &Path) {
         }
     };
     for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            discard_attachment_staging(&entry.path());
+            continue;
+        }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.')
@@ -1415,6 +1438,11 @@ pub async fn run(
         presence_in_flight: false,
         presence_refresh_pending: false,
         presence_generation: 0,
+        community_query: None,
+        community_generation: 0,
+        community_refresh_again: false,
+        channel_loaded: HashSet::new(),
+        statuses: Default::default(),
         channel_list_generation: 0,
         pending_older: HashMap::new(),
         older_warned: HashSet::new(),
@@ -1463,9 +1491,11 @@ pub async fn run(
         forward_queue: None,
     };
     worker.load_state();
+    worker.restore_statuses();
     worker.backfill();
     worker.backfill_wrapped_stickers();
     worker.backfill_extended_polls();
+    worker.backfill_channel_questions();
     worker.backfill_media_albums();
     worker.backfill_video_notes();
     worker.backfill_view_once();
@@ -1481,6 +1511,7 @@ pub async fn run(
     // file never is: a favourite fetched when the process died would
     // otherwise stay there forever, this folder having no other sweep.
     discard_attachment_staging(&worker.dirs.saved_sticker_dir());
+    status::clear_files(&worker.dirs.media_cache_dir().join("status"));
     worker.start_bot().await;
     let mut wa_events = wa_events;
     let mut tick = tokio::time::interval(link_watch::CHECK_INTERVAL);
@@ -1583,11 +1614,13 @@ pub async fn run(
                 worker.pump_prefetch();
                 worker.expire_timer_acks();
                 worker.prune_waiting_receipts();
+                worker.expire_statuses();
                 worker.reconcile_call().await;
             }
         }
     }
     worker.stop_chat_export().await;
+    status::clear_files(&worker.dirs.media_cache_dir().join("status"));
     worker.shutdown_call().await;
     worker.stop_bot().await;
 }
@@ -1880,6 +1913,11 @@ struct Worker {
     /// dialog titles and failure texts. The interface's, sent at start and
     /// whenever the setting changes.
     locale: crate::i18n::Locale,
+    community_query: Option<u64>,
+    community_generation: u64,
+    community_refresh_again: bool,
+    channel_loaded: HashSet<ChatId>,
+    statuses: status::Store,
     /// Private content may reach the UI.
     privacy_ready: bool,
     /// Phone lock state is known to be mirrored in the archive.
@@ -2235,6 +2273,7 @@ enum AnswerOwner {
 
 struct ParsedChat {
     diagnostics: HistoryDiagnostics,
+    statuses: Vec<status::HistoryPost>,
     id: String,
     name: Option<String>,
     unread: Option<u32>,
@@ -2327,6 +2366,11 @@ enum HistoryReactionBody {
     Encrypted { payload: Vec<u8>, iv: Vec<u8> },
 }
 
+enum ReactionSource<'a> {
+    Live(&'a MessageInfo),
+    History(&'a HashMap<String, Vec<u8>>),
+}
+
 struct ParsedMessage {
     id: String,
     sender: Option<String>,
@@ -2408,6 +2452,20 @@ impl Worker {
             .and_then(|value| value.parse().ok())
     }
 
+    fn store_default_message_timer(&self, seconds: u32, timestamp: i64) -> bool {
+        if let Err(error) = self
+            .archive
+            .set_default_message_timer_at(seconds, timestamp)
+        {
+            log::warn!("could not save the default message timer: {error}");
+            return false;
+        }
+        self.emit(Event::DefaultMessageTimer(
+            self.default_ephemeral_expiration(),
+        ));
+        true
+    }
+
     fn apply_ephemeral(&self, chat: &str, message: &mut wa::Message) -> Option<u32> {
         apply_ephemeral_expiration(message, self.ephemeral_expiration(chat))
     }
@@ -2429,26 +2487,32 @@ impl Worker {
                 Event::Blocklist { .. }
                     | Event::BlocklistMapped { .. }
                     | Event::Chats(_)
+                    | Event::Communities(_)
+                    | Event::ChannelReactions { .. }
+                    | Event::Updates(_)
+                    | Event::LocalCommunities(_)
+                    | Event::Statuses(_)
                     | Event::Drafts(_)
                     | Event::ChatHits { .. }
                     | Event::ChatUpdated(_)
                     | Event::Messages { .. }
                     | Event::MessageUpdated(_)
+                    | Event::IncomingReaction { .. }
                     | Event::Incoming { .. }
                     | Event::Contacts(_)
                     | Event::SearchHits { .. }
                     | Event::Labels(_)
-                    | Event::Communities(_)
+                    | Event::WhatsAppLists(_)
                     | Event::Typing { .. }
                     | Event::Call(_)
                     | Event::PhoneOnlyCall(_)
                     | Event::CallDevices(_)
                     | Event::StarredList(_)
+                    | Event::ChatStarred { .. }
                     | Event::Pins { .. }
                     | Event::ChatShared { .. }
                     | Event::ChatSharedChanged(_)
                     | Event::ChatMedia { .. }
-                    | Event::Statuses(_)
             )
         {
             return;
@@ -2753,6 +2817,9 @@ impl Worker {
     }
 
     fn emit_chats_mapped(&mut self, mapping: Option<(ChatId, ChatId)>) {
+        if let Ok(lists) = self.archive.whatsapp_lists() {
+            self.emit(Event::WhatsAppLists(lists));
+        }
         match self.archive.chats() {
             Ok(mut chats) => {
                 // Early preference sync can create an empty privacy-id row.
@@ -3011,6 +3078,12 @@ impl Worker {
             last.full = self.pn_tokens(&last.full);
         }
         chat.labels = self.archive.chat_labels(&chat.id).unwrap_or_default();
+        if let Ok(lists) = self.archive.whatsapp_lists_of(&chat.id) {
+            chat.labels.extend(lists);
+        }
+        if chat.is_group() {
+            chat.member_tags = self.archive.member_tags(&chat.id).unwrap_or_default();
+        }
         if chat.is_group() && chat.unread > 0 {
             let ours: Vec<&str> = [self.me_pn.as_deref(), self.me_lid.as_deref()]
                 .into_iter()
@@ -3347,7 +3420,8 @@ impl Worker {
     /// keys.
     fn backfill_wrapped_stickers(&mut self) {
         const KEY: &str = "wrapped_stickers";
-        if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
+        const VERSION: &str = "2";
+        if self.archive.meta(KEY).ok().flatten().as_deref() == Some(VERSION) {
             return;
         }
         let rows = match self.archive.unsupported_with_raw() {
@@ -3363,15 +3437,17 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            let base = message.base_message();
-            if !base.lottie_sticker_message.is_set() && !base.audio_sticker_message.is_set() {
-                continue;
-            }
             let Some(content @ Content::Sticker { .. }) = classify(&message) else {
                 continue;
             };
-            let Some(old) = self.archive.message(&chat, &id).ok().flatten() else {
-                continue;
+            let old = match self.archive.message(&chat, &id) {
+                Ok(Some(old)) => old,
+                Ok(None) => continue,
+                Err(error) => {
+                    log::warn!("could not read a sticker's archived message: {error}");
+                    failed = true;
+                    continue;
+                }
             };
             if old.edited {
                 continue;
@@ -3385,7 +3461,7 @@ impl Worker {
                 }
             }
         }
-        if !failed && let Err(error) = self.archive.set_meta(KEY, "1") {
+        if !failed && let Err(error) = self.archive.set_meta(KEY, VERSION) {
             log::warn!("could not mark wrapped sticker migration complete: {error}");
         }
         if updated > 0 {
@@ -3692,7 +3768,7 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            let base = message.base_message();
+            let base = message_envelope(&message);
             if !motion_photo_child(base) {
                 continue;
             }
@@ -3767,7 +3843,7 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            if !hidden(message.base_message()) {
+            if !hidden(message_envelope(&message)) {
                 continue;
             }
             match self.archive.delete_message(&chat, &id) {
@@ -4087,11 +4163,17 @@ impl Worker {
     }
 
     fn reveal_private_content(&mut self) {
-        if self.privacy_ready {
+        let was_ready = self.privacy_ready;
+        if !was_ready {
+            self.privacy_ready = true;
+            self.load_state();
+        }
+        self.emit_call_log();
+        self.emit_communities();
+        self.emit_statuses();
+        if was_ready {
             return;
         }
-        self.privacy_ready = true;
-        self.load_state();
         self.publish_blocklist(None);
         self.emit(Event::Syncing(self.syncing));
         // A call that was withheld while the locks were unknown is re-sent now that they are: the
@@ -4102,7 +4184,7 @@ impl Worker {
         self.emit_stickers();
         self.emit_starred();
         // The Updates page was withheld with the other private content.
-        self.emit_statuses();
+        self.emit_updates();
         // Answer the reads made while content was withheld, now that the
         // chat list they belong to has been sent.
         for page in std::mem::take(&mut self.withheld_pages) {
@@ -4174,7 +4256,7 @@ impl Worker {
             self.emit_chats_mapped(Some((lid_chat.clone(), chat.clone())));
         }
         if statuses_moved {
-            self.emit_statuses();
+            self.emit_updates();
         }
         match self.archive.removed_message_ids(&chat) {
             Ok(ids) => {
@@ -4681,6 +4763,14 @@ impl Worker {
         tokio::spawn(async move {
             match client.groups().fetch_metadata(&jid).await {
                 Ok(metadata) => {
+                    let entries = member_tags::metadata_tags(&metadata.participants);
+                    if !entries.is_empty() {
+                        let _ = commands.send(Command::GroupMemberTags {
+                            chat: chat.clone(),
+                            leave_generation,
+                            entries,
+                        });
+                    }
                     let (participants, admin) =
                         new_group::group_members(&metadata.participants, &me, &lids);
                     let settings = group_admin::settings_of(&metadata, &lids);
@@ -4854,6 +4944,10 @@ impl Worker {
                 self.set_status(LinkStatus::Connecting);
             }
             E::Connected(_) => {
+                self.channel_loaded.clear();
+                self.refresh_communities();
+                self.emit_call_log();
+                self.emit_status_audience();
                 let (pn, lid, name) = match &self.client {
                     Some(client) => (client.pn(), client.lid(), Some(client.push_name())),
                     None => (None, None, None),
@@ -4870,6 +4964,7 @@ impl Worker {
                 self.retry_avatars();
                 self.pump_read_sync();
                 self.pump_favorite_chats();
+                self.recover_chat_lists();
                 self.poll_history.reconnect(Instant::now());
                 self.push_favorites();
                 self.fetch_missing_favorites();
@@ -4894,11 +4989,19 @@ impl Worker {
                     let followed = client.clone();
                     self.channel_list_generation = self.channel_list_generation.wrapping_add(1);
                     let generation = self.channel_list_generation;
+                    let session = self.star_session;
                     tokio::spawn(async move {
                         // A channel's Mute lives on the channel, not in the
                         // chat's app state, so read it from the server.
                         match followed.newsletter().list_subscribed().await {
                             Ok(list) => {
+                                for metadata in &list {
+                                    let _ = channels.send(Command::ChannelMetadata {
+                                        chat: metadata.jid.to_string(),
+                                        session,
+                                        details: channels::channel_details(metadata),
+                                    });
+                                }
                                 let pictures = list
                                     .iter()
                                     .map(|channel| {
@@ -4912,7 +5015,7 @@ impl Worker {
                                 // which leaves only the bare id to show. Every
                                 // id goes, named or not: the list is also what
                                 // tells a followed channel from a stale one.
-                                let names = list
+                                let names: Vec<_> = list
                                     .iter()
                                     .map(|channel| (channel.jid.to_string(), channel.name.clone()))
                                     .collect();
@@ -4922,6 +5025,10 @@ impl Worker {
                                         Some((channel.jid.to_string(), channel.muted?))
                                     })
                                     .collect();
+                                let _ = channels.send(Command::FollowedChannels {
+                                    generation,
+                                    names: names.clone(),
+                                });
                                 let _ = channels.send(Command::ChannelNames { generation, names });
                                 let _ = channels.send(Command::ChannelMutes(mutes));
                                 let _ = channels.send(Command::ChannelPictures(Some(pictures)));
@@ -5180,6 +5287,14 @@ impl Worker {
                     self.finish_leave(&chat, false);
                 }
                 self.request_group_info(&chat, true);
+                if matches!(
+                    &*update.action,
+                    GroupNotificationAction::Create { .. }
+                        | GroupNotificationAction::Link { .. }
+                        | GroupNotificationAction::Unlink { .. }
+                ) {
+                    self.refresh_communities();
+                }
             }
             E::ArchiveUpdate(update) => {
                 let chat = self.canonical(&update.jid);
@@ -5224,6 +5339,8 @@ impl Worker {
             E::RemoveRecentStickerUpdate(update) => self.recent_sticker_removed(update),
             E::FavoriteStickerUpdate(update) => self.favorite_sticker_update(update),
             E::FavoritesUpdate(update) => self.favorite_chats_update(update),
+            E::LabelEditUpdate(update) => self.chat_list_updated(update),
+            E::LabelAssociationUpdate(update) => self.chat_list_member_updated(update),
             E::StarUpdate(update) => self.star_update(update),
             E::LockChatUpdate(update) => {
                 let chat = self.canonical(&update.jid);
@@ -5304,22 +5421,7 @@ impl Worker {
                 let id = self.canonical(&update.from);
                 let timestamp = update.setting_timestamp.as_secs();
                 if self.is_me(&id) {
-                    let stored = self
-                        .archive
-                        .meta("default_ephemeral_setting_timestamp")
-                        .ok()
-                        .flatten()
-                        .and_then(|value| value.parse::<i64>().ok())
-                        .unwrap_or_default();
-                    if timestamp >= stored {
-                        let _ = self
-                            .archive
-                            .set_meta("default_ephemeral_expiration", &update.duration.to_string());
-                        let _ = self.archive.set_meta(
-                            "default_ephemeral_setting_timestamp",
-                            &timestamp.to_string(),
-                        );
-                    }
+                    self.store_default_message_timer(update.duration, timestamp);
                 }
             }
             E::PictureUpdate(update) => {
@@ -5368,6 +5470,8 @@ impl Worker {
                 self.emit(self.me_event());
                 self.push_name_synced();
             }
+            E::NewsletterLiveUpdate(update) => self.channel_live_update(update),
+            E::StatusPrivacyUpdate(_) => self.emit_status_audience(),
             E::OfflineSyncCompleted(_) => self.emit_chats(),
             E::ServerAck(ack) => self.server_ack(ack),
             _ => {}
@@ -5498,6 +5602,10 @@ impl Worker {
         self.pin_generation.clear();
         // Pin answers carry the same session as star answers.
         self.star_session = self.star_session.wrapping_add(1);
+        self.statuses = Default::default();
+        self.community_query = None;
+        self.community_refresh_again = false;
+        self.channel_loaded.clear();
         // A change or ack sent under the old account belongs to that account:
         // the next one must not inherit it, and a completion it discarded
         // cannot clear the saving state itself, so the interface drops that
@@ -5605,6 +5713,10 @@ impl Worker {
 
     fn on_receipt(&mut self, receipt: &wa_events::Receipt) {
         self.learn_source(&receipt.source);
+        if receipt.source.chat.is_status_broadcast() {
+            self.sync_status_views(receipt);
+            return;
+        }
         let chat = self.canonical(&receipt.source.chat);
         log::debug!(
             "receipt {:?} from {} (chat {chat}, from me: {}, offline: {}) for {:?}",
@@ -5646,9 +5758,7 @@ impl Worker {
                         }
                         // Offline, messages are filed in batches after their
                         // receipts: the read applies once the message is.
-                        Ok(None) if !receipt.source.chat.is_status_broadcast() => {
-                            self.early.wait_read(&chat, id, played);
-                        }
+                        Ok(None) => self.early.wait_read(&chat, id, played),
                         _ => {}
                     }
                     if !read.contains(&chat) {
@@ -5933,6 +6043,7 @@ impl Worker {
     fn ingest(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) {
         self.learn_source(&info.source);
         if info.source.chat.is_status_broadcast() {
+            self.ingest_update(message, info);
             self.ingest_status(message, info);
             return;
         }
@@ -5954,7 +6065,12 @@ impl Worker {
             self.canonical(&info.source.sender)
         };
         let push_name = (!info.push_name.is_empty()).then(|| info.push_name.clone());
-        let base = message.base_message();
+        let base = message_envelope(message);
+        if info.source.chat.is_group()
+            && let Some((tag, at)) = member_tags::member_tag_of(base, info.timestamp.as_secs())
+        {
+            self.file_member_tag(&chat, &sender, tag, at);
+        }
         // Our phone's reaction to a contact's list message names the list,
         // and the message is in the chat with them.
         let chat = if from_me
@@ -6089,17 +6205,11 @@ impl Worker {
             return;
         }
         if let Some(reaction) = base.reaction_message.as_option() {
-            self.store_plain_reaction(
-                &chat,
-                &sender,
-                from_me,
-                reaction,
-                info.timestamp.as_millis(),
-            );
+            self.store_plain_reaction(&chat, &sender, reaction, info);
             return;
         }
         if base.enc_reaction_message.is_set() {
-            self.store_enc_reaction(&chat, &sender, from_me, base, info.timestamp.as_millis());
+            self.store_enc_reaction(&chat, &sender, base, info);
             return;
         }
         if let Some(update) = base.poll_update_message.as_option() {
@@ -6135,7 +6245,9 @@ impl Worker {
                 return;
             }
         }
-        let quoted = self.quoted_of(base);
+        let quoted = self
+            .channel_question_quote(&chat, base)
+            .or_else(|| self.quoted_of(base));
         let mentions = self.mentions_of(&recorded_mention_ids(base));
         let row = Message {
             id: info.id.to_string(),
@@ -6182,6 +6294,10 @@ impl Worker {
                 Err(_) => false,
             };
         let id = row.id.clone();
+        let newsletter_chat = info
+            .newsletter_server_id
+            .filter(|_| info.source.chat.is_newsletter())
+            .map(|server_id| (row.chat.clone(), server_id));
         self.archive_list_message(
             list,
             row,
@@ -6189,6 +6305,11 @@ impl Worker {
             push_name.as_deref(),
             poll_baseline,
         );
+        if let Some((chat, server_id)) = newsletter_chat
+            && matches!(self.archive.message(&chat, &id), Ok(Some(_)))
+        {
+            let _ = self.archive.index_channel_post(&chat, &id, server_id);
+        }
         if sent_elsewhere {
             self.settle_early_receipts(&chat, &id);
         }
@@ -6347,9 +6468,8 @@ impl Worker {
         &mut self,
         chat: &str,
         sender: &str,
-        from_me: bool,
         reaction: &wa::message::ReactionMessage,
-        sent_at: i64,
+        info: &MessageInfo,
     ) {
         let Some(target) = reaction
             .key
@@ -6361,19 +6481,21 @@ impl Worker {
         };
         let emoji = reaction_emoji(reaction.text.as_deref(), reaction.grouping_key.as_deref())
             .unwrap_or_default();
-        let sent_at = reaction.sender_timestamp_ms.unwrap_or(sent_at);
+        let sent_at = reaction
+            .sender_timestamp_ms
+            .unwrap_or(info.timestamp.as_millis());
         let body = HistoryReactionBody::Plain(emoji);
-        let reaction = WaitingReaction::new(chat, &target, sender, from_me, body, sent_at);
-        self.file_reaction(reaction, None);
+        let reaction =
+            WaitingReaction::new(chat, &target, sender, info.source.is_from_me, body, sent_at);
+        self.file_reaction(reaction, ReactionSource::Live(info));
     }
 
     fn store_enc_reaction(
         &mut self,
         chat: &str,
         sender: &str,
-        from_me: bool,
         message: &wa::Message,
-        sent_at: i64,
+        info: &MessageInfo,
     ) {
         let Some(env) = extract_secret_encrypted(message) else {
             return;
@@ -6388,25 +6510,33 @@ impl Worker {
             payload: env.enc_payload.to_vec(),
             iv: env.enc_iv.to_vec(),
         };
-        let reaction = WaitingReaction::new(chat, target, sender, from_me, body, sent_at);
-        self.file_reaction(reaction, None);
+        let reaction = WaitingReaction::new(
+            chat,
+            target,
+            sender,
+            info.source.is_from_me,
+            body,
+            info.timestamp.as_millis(),
+        );
+        self.file_reaction(reaction, ReactionSource::Live(info));
     }
 
     /// Applies a reaction, or its removal. One whose target is not filed yet
     /// waits for it in `early`: offline, messages are filed in batches, and a
     /// reaction's target may only come with history.
-    fn file_reaction(
-        &mut self,
-        reaction: WaitingReaction,
-        secrets: Option<&HashMap<String, Vec<u8>>>,
-    ) {
-        if matches!(
-            self.archive.message(&reaction.chat, &reaction.target),
-            Ok(None)
-        ) {
+    fn file_reaction(&mut self, reaction: WaitingReaction, source: ReactionSource<'_>) {
+        let Ok(original) = self.archive.message(&reaction.chat, &reaction.target) else {
+            log::warn!("could not read the target of a reaction");
+            return;
+        };
+        let Some(original) = original else {
             self.early.wait_reaction(reaction);
             return;
-        }
+        };
+        let (live, secrets) = match source {
+            ReactionSource::Live(info) => (Some(info), None),
+            ReactionSource::History(secrets) => (None, Some(secrets)),
+        };
         let WaitingReaction {
             chat,
             target,
@@ -6418,24 +6548,48 @@ impl Worker {
         } = reaction;
         if let Some(updated) = self.apply_reaction(&chat, &target, &sender, from_me, body, secrets)
         {
-            // As on WhatsApp, someone reacting to one of our messages brings
-            // the chat up the list; history (which passes its secrets) and a
-            // removed reaction do not.
-            let raised = secrets.is_none()
+            // Compare the stored result for both plain and encrypted reactions.
+            // A replay or withdrawal only refreshes the existing bubble.
+            if let Some(info) = live
                 && !from_me
+                && !self.is_me(&sender)
                 && updated.from_me
-                && updated
+                && !matches!(updated.content, Content::Revoked | Content::Call { .. })
+                && let Some(added) = updated
                     .reactions
                     .iter()
-                    .any(|reaction| reaction.sender == sender && !reaction.emoji.is_empty());
-            self.emit(Event::MessageUpdated(Box::new(updated)));
-            if raised {
+                    .find(|r| r.sender == sender && !r.from_me && !r.emoji.is_empty())
+                && !original
+                    .reactions
+                    .iter()
+                    .any(|r| r.sender == sender && r.emoji == added.emoji)
+            {
                 let at = (sent_at / 1000).min(crate::util::now());
                 if let Err(error) = self.archive.touch_activity(&chat, at) {
                     log::warn!("could not date a chat by its reaction: {error}");
                 }
+                // Refresh mute and archive state before the notification.
                 self.emit_chat(&chat);
+                if !self.syncing
+                    && !info.is_offline
+                    && info.unavailable_request_id.is_none()
+                    && !info.source.chat.is_newsletter()
+                {
+                    let reaction = crate::backend::ReactionNotice {
+                        sender,
+                        sender_name: (!info.push_name.is_empty())
+                            .then(|| info.push_name.to_string()),
+                        emoji: added.emoji.clone(),
+                        timestamp: info.timestamp.as_secs(),
+                    };
+                    self.emit(Event::IncomingReaction {
+                        message: Box::new(updated),
+                        reaction,
+                    });
+                    return;
+                }
             }
+            self.emit(Event::MessageUpdated(Box::new(updated)));
         }
     }
 
@@ -6590,7 +6744,7 @@ impl Worker {
             reaction.body,
             reaction.sent_at,
         );
-        self.file_reaction(reaction, Some(secrets));
+        self.file_reaction(reaction, ReactionSource::History(secrets));
     }
 
     fn decrypt_enc_reaction(
@@ -7212,6 +7366,10 @@ impl Worker {
             self.remember_push_name(&id, name);
         }
         for mut chat in parsed.chats {
+            if chat.id == "status@broadcast" {
+                self.file_status_history(chat.statuses);
+                continue;
+            }
             let id = self.canonical_str(&chat.id);
             if id.ends_with("@broadcast") {
                 continue;
@@ -8097,7 +8255,9 @@ impl Worker {
             | Command::SendSticker { chat, .. }
             | Command::SendGif { chat, .. }
             | Command::SendLocation { chat, .. }
-            | Command::CreatePoll { chat, .. } => Some(chat),
+            | Command::ShareContact { chat, .. }
+            | Command::CreateChatEvent { chat, .. } => Some(chat),
+            Command::CreatePoll { chat, .. } if !chat.ends_with("@newsletter") => Some(chat),
             // A batch goes to every recipient or to none of them.
             Command::Forward { to_chats, .. } => to_chats
                 .iter()
@@ -8119,6 +8279,18 @@ impl Worker {
         if let Some(chat) = destination
             && !writable(chat)
         {
+            if matches!(&command, Command::CreateChatEvent { .. }) {
+                let error = if self.blocklist.contains(&self.canonical_str(chat)) {
+                    "Unblock this contact to send messages."
+                } else {
+                    "This conversation is read-only in ZapFast"
+                };
+                self.emit(Event::ChatEventCreated {
+                    chat: chat.clone(),
+                    error: Some(error.into()),
+                });
+                return;
+            }
             if self.blocklist.contains(&self.canonical_str(chat)) {
                 self.refuse_blocked(command);
                 return;
@@ -8173,7 +8345,7 @@ impl Worker {
                 self.emit_call_devices().await;
             }
             Command::LoadCallLog => self.emit_call_log(),
-            Command::LoadStatuses => self.emit_statuses(),
+            Command::LoadUpdates => self.emit_updates(),
             Command::SendStatusText {
                 attempt,
                 text,
@@ -8189,9 +8361,9 @@ impl Worker {
                 id,
                 sender,
                 receipts,
-            } => self.mark_status_viewed(id, sender, receipts),
+            } => self.mark_update_viewed(id, sender, receipts),
             Command::FetchStatusMedia { id } => self.fetch_status_media(id),
-            Command::StatusPosted {
+            Command::UpdateStatusPosted {
                 session,
                 attempt,
                 id,
@@ -8201,27 +8373,54 @@ impl Worker {
                 // A post that finished after a logout belongs to the account
                 // that went away, not the one linked now.
                 if session == self.account_session {
-                    self.status_posted(attempt, id, content, background);
+                    self.update_posted(attempt, id, content, background);
                 }
             }
-            Command::StatusDownloaded {
+            Command::UpdateStatusDownloaded {
                 session,
                 id,
                 result,
             } => {
                 if session == self.account_session {
-                    self.status_downloaded(id, result);
+                    self.update_downloaded(id, result);
                 }
             }
-            Command::StatusFailed {
+            Command::UpdateStatusFailed {
                 session,
                 attempt,
                 error,
             } => {
                 if session == self.account_session {
-                    self.emit(Event::StatusFailed { attempt, error });
+                    self.emit(Event::UpdateStatusFailed { attempt, error });
                 }
             }
+            Command::ChatListsSynced {
+                session,
+                complete: true,
+            } if session == self.star_session => self.chat_lists_synced(),
+            Command::ChatListsSynced { .. } => {}
+            Command::CreateWhatsAppList(name) => self.create_whatsapp_list(name),
+            Command::SetWhatsAppListMembership { chat, list, member } => {
+                self.set_whatsapp_list_membership(chat, list, member)
+            }
+            Command::SetMemberTag { chat, tag } => self.set_member_tag(chat, tag),
+            Command::GroupMemberTags {
+                chat,
+                leave_generation,
+                entries,
+            } => {
+                self.apply_member_tags(&chat, leave_generation, entries);
+            }
+            Command::MemberTagSent {
+                session,
+                chat,
+                tag,
+                at,
+                success,
+            } if session == self.star_session => {
+                self.member_tag_sent(&chat, &tag, at, success);
+            }
+            Command::MemberTagSent { .. } => {}
             Command::RefreshPoll { chat, message } => self.refresh_poll(chat, message),
             Command::PollHistoryFailed {
                 chat,
@@ -8232,6 +8431,9 @@ impl Worker {
                     .fail(&chat, &message, requested, Instant::now());
                 self.emit_message(&chat, &message);
                 self.pump_poll_history();
+            }
+            Command::CreatePoll { chat, draft } if chat.ends_with("@newsletter") => {
+                self.publish_channel(chat, crate::model::ChannelUpdate::Poll(draft));
             }
             Command::CreatePoll { chat, draft } => self.create_poll(chat, draft),
             Command::PollCreated {
@@ -8259,6 +8461,19 @@ impl Worker {
                 mentions,
                 preview,
             } => self.send_text(chat, text, quoting, mentions, preview),
+            Command::ReplyNotification { chat, text } => {
+                if self.destination_writable(&chat)
+                    && matches!(self.archive.chat(&chat), Ok(Some(chat)) if !chat.locked && !chat.archived)
+                    && self.connected_client().is_some()
+                {
+                    self.send_text(chat, text, None, Vec::new(), None);
+                } else {
+                    self.emit(Event::Error(
+                        crate::i18n::gettext(self.locale, "Couldn't send notification reply")
+                            .into_owned(),
+                    ));
+                }
+            }
             Command::FetchLinkPreview { url } => self.fetch_link_preview(url),
             Command::SendLocation {
                 chat,
@@ -8402,6 +8617,13 @@ impl Worker {
                 until,
             } => self.search_chat_messages(chat, query, from, until),
             Command::LoadStarred => self.emit_starred(),
+            Command::LoadChatStarred(chat) => {
+                let result = self
+                    .archive
+                    .starred_in(Some(&chat), STARRED_LIMIT)
+                    .map_err(|error| error.to_string());
+                self.emit(Event::ChatStarred { chat, result });
+            }
             Command::SetStar {
                 chat,
                 message,
@@ -8532,20 +8754,43 @@ impl Worker {
                 }
             }
             Command::PickFiles { chat, documents } => {
-                let commands = self.commands.clone();
-                let locale = self.locale;
-
-                tokio::task::spawn_blocking(move || {
-                    let paths = rfd::FileDialog::new()
-                        .set_title(crate::i18n::gettext(locale, "Send to WhatsApp"))
-                        .pick_files()
-                        .unwrap_or_default();
-                    let _ = commands.send(Command::Picked {
-                        chat,
-                        paths,
-                        documents,
-                    });
-                });
+                self.pick_attachments(chat, documents, None);
+            }
+            Command::PickMedia { chat, kind } => self.pick_attachments(chat, false, Some(kind)),
+            Command::CapturePhoto { chat } => self.capture_photo(chat),
+            Command::PhotoCaptured {
+                chat,
+                generation,
+                result,
+            } => {
+                if generation == self.account_session {
+                    self.emit(Event::CapturedPhoto { chat, result });
+                }
+            }
+            Command::ShareContact { chat, contact } => self.share_contact(chat, contact),
+            Command::CreateChatEvent {
+                chat,
+                name,
+                description,
+                starts_at,
+            } => {
+                self.create_chat_event(chat, name, description, starts_at);
+            }
+            Command::ChatEventSent {
+                chat,
+                generation,
+                result,
+            } => {
+                if generation == self.account_session {
+                    let error = match result {
+                        Ok((row, raw)) => {
+                            self.store_message(*row, Some(raw), None);
+                            None
+                        }
+                        Err(error) => Some(error),
+                    };
+                    self.emit(Event::ChatEventCreated { chat, error });
+                }
             }
             Command::LoadStorageStats { token } => self.measure_storage(token, false),
             Command::ClearMediaCache { token } => self.measure_storage(token, true),
@@ -8975,6 +9220,32 @@ impl Worker {
                     waker.wake();
                 });
             }
+            Command::SavePastedPicture {
+                width,
+                height,
+                rgba,
+            } => {
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                let locale = self.locale;
+                tokio::task::spawn_blocking(move || {
+                    if let Some(event) =
+                        attachments::save_attachment(locale, "Photo.png", |target| {
+                            image::save_buffer_with_format(
+                                target,
+                                &rgba,
+                                width,
+                                height,
+                                image::ColorType::Rgba8,
+                                image::ImageFormat::Png,
+                            )
+                        })
+                    {
+                        let _ = events.send(event);
+                        waker.wake();
+                    }
+                });
+            }
             Command::AttachmentMissing {
                 chat,
                 message,
@@ -9093,20 +9364,17 @@ impl Worker {
             Command::PickStickerPicture => {
                 let commands = self.commands.clone();
                 let locale = self.locale;
-
+                let previews = self.dirs.sticker_cache_dir().join("previews");
                 tokio::task::spawn_blocking(move || {
                     let result = match rfd::FileDialog::new()
                         .set_title(crate::i18n::gettext(locale, "Make a sticker"))
                         .add_filter(
-                            crate::i18n::gettext(locale, "Pictures"),
-                            &["png", "jpg", "jpeg", "webp", "gif"],
+                            "Pictures and videos",
+                            &["png", "jpg", "jpeg", "webp", "gif", "mp4", "m4v", "mov"],
                         )
                         .pick_file()
                     {
-                        Some(path) => std::fs::read(&path)
-                            .map_err(|error| error.to_string())
-                            .and_then(|bytes| super::sticker_maker::inspect(&bytes))
-                            .map(|(width, height, transparent)| (path, width, height, transparent)),
+                        Some(path) => super::sticker_maker::inspect_file(&path, &previews),
                         // Ignore file-picker cancellation.
                         None => Err(String::new()),
                     };
@@ -9114,12 +9382,7 @@ impl Worker {
                 });
             }
             Command::StickerPicturePicked { result } => match result {
-                Ok((path, width, height, transparent)) => self.emit(Event::StickerPicture {
-                    path,
-                    width,
-                    height,
-                    transparent,
-                }),
+                Ok(source) => self.emit(Event::StickerPicture(source)),
                 Err(error) if error.is_empty() => {}
                 Err(error) => self.emit(Event::Error(sticker_failure(self.locale, &error))),
             },
@@ -9133,19 +9396,16 @@ impl Worker {
             } => {
                 let commands = self.commands.clone();
                 let dir = self.dirs.sticker_cache_dir().join("made");
+                let sounds = self.dirs.saved_sticker_dir().join("sounds");
                 tokio::task::spawn_blocking(move || {
-                    let result = std::fs::read(&source)
-                        .map_err(|error| error.to_string())
-                        .and_then(|bytes| {
-                            super::sticker_maker::make(&bytes, crop, transparent, &emojis)
-                        })
-                        .and_then(|sticker| {
-                            std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-                            let hash = super::sticker_store::content_hash(&sticker);
-                            let path = dir.join(format!("{hash}.webp"));
-                            std::fs::write(&path, sticker).map_err(|error| error.to_string())?;
-                            Ok(path)
-                        });
+                    let result = super::sticker_maker::save(
+                        &source,
+                        crop,
+                        transparent,
+                        &emojis,
+                        &dir,
+                        &sounds,
+                    );
                     let _ = commands.send(Command::StickerMade {
                         result,
                         chat,
@@ -9198,20 +9458,15 @@ impl Worker {
                 let result = result.map_err(|error| sticker_failure(self.locale, &error));
                 self.emit(Event::PictureInspected { target, result });
             }
-            Command::ApplyPictureEdit {
-                target,
-                source,
-                width,
-                height,
-                crop,
-                turns,
-            } => {
+            Command::ApplyPictureEdit(edit) => {
                 let commands = self.commands.clone();
                 let dir = self.dirs.media_cache_dir().join("edited");
                 tokio::task::spawn_blocking(move || {
-                    let result =
-                        super::picture_edit::write(&source, width, height, crop, turns, &dir);
-                    let _ = commands.send(Command::PictureEdited { target, result });
+                    let result = super::picture_edit::write(&edit, &dir);
+                    let _ = commands.send(Command::PictureEdited {
+                        target: edit.target,
+                        result,
+                    });
                 });
             }
             Command::PictureEdited { target, result } => {
@@ -9455,11 +9710,46 @@ impl Worker {
                 self.emit(Event::AccountPrivacy { values, failed });
             }
             Command::FetchAccountPrivacy => {
+                self.emit(Event::DefaultMessageTimer(
+                    self.default_ephemeral_expiration(),
+                ));
                 if let Some(client) = self.client.clone() {
                     let commands = self.commands.clone();
                     tokio::spawn(async move {
                         publish_account_privacy(&client, &commands).await;
                     });
+                }
+            }
+            Command::SetDefaultMessageTimer(seconds) => {
+                if let Some(client) = self.client.clone()
+                    && matches!(seconds, 0 | 86_400 | 604_800 | 7_776_000)
+                {
+                    let commands = self.commands.clone();
+                    let session = self.account_session;
+                    let requested_at = crate::util::now();
+                    tokio::spawn(async move {
+                        let accepted = client.set_default_disappearing_mode(seconds).await.is_ok();
+                        let _ = commands.send(Command::DefaultMessageTimerSet {
+                            seconds,
+                            session,
+                            requested_at,
+                            accepted,
+                        });
+                    });
+                } else {
+                    self.emit(Event::DefaultMessageTimerSet(false));
+                }
+            }
+            Command::DefaultMessageTimerSet {
+                seconds,
+                session,
+                requested_at,
+                accepted,
+            } => {
+                if session == self.account_session {
+                    let accepted =
+                        accepted && self.store_default_message_timer(seconds, requested_at);
+                    self.emit(Event::DefaultMessageTimerSet(accepted));
                 }
             }
             Command::SetAccountPrivacy { kind, choice } => self.set_account_privacy(kind, choice),
@@ -9902,6 +10192,129 @@ impl Worker {
                     }
                 }
             }
+            Command::LoadCommunities => self.refresh_local_communities(),
+            Command::CreateSpace {
+                kind,
+                name,
+                description,
+            } => self.create_space(kind, name, description),
+            Command::SpaceCreated {
+                session,
+                kind,
+                result,
+            } => {
+                if session == self.account_session {
+                    self.space_created(kind, result);
+                }
+            }
+
+            Command::CommunitiesListed {
+                generation,
+                snapshot,
+            } => self.communities_listed(generation, snapshot),
+            Command::OpenChannel(chat) => self.open_channel(chat),
+            Command::ChannelMetadata {
+                chat,
+                session,
+                details,
+            } => {
+                if session == self.star_session && self.status.is_connected() {
+                    self.emit(Event::ChannelMetadata { chat, details });
+                }
+            }
+            Command::PublishChannel { chat, update } => self.publish_channel(chat, update),
+            Command::ChannelPublished {
+                chat,
+                session,
+                update,
+                result,
+            } => {
+                if session == self.star_session {
+                    self.channel_published(chat, update, result);
+                }
+            }
+            Command::OpenChannelQuestion { chat, message } => {
+                self.open_channel_question(chat, &message);
+            }
+            Command::FollowedChannels { generation, names } => {
+                self.remember_followed_channels(generation, names)
+            }
+            Command::ChannelReacted {
+                chat,
+                id,
+                emoji,
+                session,
+                result,
+            } if session == self.star_session => {
+                self.channel_reacted(&chat, &id, &emoji, result);
+            }
+            Command::ChannelReacted { .. } => {}
+            Command::ChannelPosts {
+                chat,
+                session,
+                result,
+            } => self.channel_posts(chat, session, result),
+            Command::OpenStatus(key, receipts) => self.view_status(key, receipts),
+            Command::OpenStatusChannel(key) => self.open_status_channel(key),
+            Command::StatusChannelResolved {
+                key,
+                session,
+                result,
+            } if session == self.star_session && self.status_accessible(&key.sender) => {
+                self.emit(Event::StatusChannelLink { key, result });
+            }
+            Command::StatusChannelResolved { .. } => {}
+            Command::LoadStatuses => self.emit_statuses(),
+            Command::SaveStatusPrivacy {
+                baseline,
+                audience,
+                members,
+            } => {
+                self.save_status_privacy(baseline, audience, members);
+            }
+            Command::StatusPrivacySaved { session, result } if session == self.star_session => {
+                self.emit_status_audience();
+                self.emit(Event::StatusPrivacySaved(result));
+            }
+            Command::StatusPrivacySaved { .. } => {}
+            Command::DownloadStatus(key) => self.download_status(key),
+            Command::StatusDownloaded {
+                key,
+                session,
+                result,
+                thumbnail,
+            } => self.status_downloaded(key, session, result, thumbnail),
+            Command::ReplyStatus(key, reply) => self.reply_status(key, reply),
+            Command::ReactStatus(key, emoji) => self.react_status(key, emoji),
+            Command::RepostStatus(key) => self.repost_status(key),
+            Command::StatusReactionSent {
+                key,
+                session,
+                result,
+            } if session == self.star_session => {
+                self.emit(Event::StatusReacted { key, result });
+            }
+            Command::StatusReactionSent { .. } => {}
+            Command::PostStatus { draft, audience } => self.post_status(draft, audience),
+            Command::PickStatusMedia(request) => self.pick_status_media(request),
+            Command::StatusMediaPicked { request, result } => {
+                self.emit(Event::StatusMediaPicked { request, result });
+            }
+            Command::StatusSent { session, result } if session == self.star_session => {
+                self.emit(Event::StatusSent(result))
+            }
+            Command::StatusSent { .. } => {}
+            Command::StatusPosted { session, id, raw } if session == self.star_session => {
+                self.status_posted(id, *raw)
+            }
+            Command::StatusPosted { .. } => {}
+            Command::StatusReplied {
+                session,
+                chat,
+                id,
+                raw,
+            } if session == self.star_session => self.status_replied(chat, id, *raw),
+            Command::StatusReplied { .. } => {}
             Command::ChannelMutes(mutes) => {
                 for (chat, muted) in mutes {
                     let Ok(Some(known)) = self.archive.chat(&chat) else {
@@ -11551,7 +11964,8 @@ impl Worker {
             );
             return;
         };
-        let original = message.base_message();
+        let original = message_envelope(&message);
+        let original = channels::question_body(original).unwrap_or(original);
         let base = match interactive::image_at(original, card) {
             Some(image) => {
                 let mut proto = wa::Message::default();
@@ -11604,11 +12018,7 @@ impl Worker {
             } else if let Some(sticker) = sticker_of(&base) {
                 (
                     Box::new(sticker.clone()),
-                    if base.lottie_sticker_message.is_set() || sticker.is_lottie == Some(true) {
-                        "application/was".to_owned()
-                    } else {
-                        sticker.mimetype.clone().unwrap_or_default()
-                    },
+                    sticker_mime(&base, sticker).to_owned(),
                     None,
                 )
             } else {
@@ -11693,34 +12103,15 @@ impl Worker {
                 media.url = None;
                 return Some(Box::new(media.clone()));
             }
-            if let Some(media) = fresh_base.sticker_message.as_option_mut() {
+            if let Some(mut media) = sticker_of(&fresh_base).cloned() {
                 media.direct_path = Some(direct);
                 media.url = None;
-                return Some(Box::new(media.clone()));
-            }
-            if let Some(media) = [
-                &mut fresh_base.lottie_sticker_message,
-                &mut fresh_base.audio_sticker_message,
-            ]
-            .into_iter()
-            .find_map(|wrapper| {
-                wrapper
-                    .as_option_mut()?
-                    .message
-                    .as_option_mut()?
-                    .sticker_message
-                    .as_option_mut()
-            }) {
-                media.direct_path = Some(direct);
-                media.url = None;
-                return Some(Box::new(media.clone()));
+                return Some(Box::new(media));
             }
             None
         };
         let dir = self.download_dir(&chat);
         let cache = self.dirs.media_cache_dir();
-        // In the reader's own folder a document keeps the name it was sent
-        // with (#363); the cache keeps names unique by message.
         let own_folder = dir != self.dirs.media_cache_dir();
         let commands = self.commands.clone();
         // A card's picture is small and has no ring of its own.
@@ -11738,19 +12129,26 @@ impl Worker {
         });
         tokio::spawn(async move {
             let cache_id = card.map_or_else(|| id.clone(), |index| format!("{id}-card-{index}"));
-            let cache_path = media_path(&cache, &chat, &cache_id, &mime, file_name.as_deref());
+            let cache_path =
+                attachment_cache_path(&cache, &chat, &cache_id, &mime, file_name.as_deref());
             let named = file_name
                 .as_deref()
                 .filter(|_| own_folder)
                 .and_then(|name| named_media_path(&dir, &mime, name));
             let keep_others = named.is_some();
-            let path = named
-                .unwrap_or_else(|| media_path(&dir, &chat, &cache_id, &mime, file_name.as_deref()));
+            let path = if own_folder {
+                named.unwrap_or_else(|| {
+                    media_path(&dir, &chat, &cache_id, &mime, file_name.as_deref())
+                })
+            } else {
+                cache_path.clone()
+            };
+            let dir = path.parent().unwrap_or(&dir);
             let result = with_attachment_deadline(deadline, async {
                 match fetch_attachment(
                     &client,
                     &*downloadable,
-                    &dir,
+                    dir,
                     &path,
                     limit,
                     keep_others,
@@ -13375,24 +13773,56 @@ impl Worker {
         let me = self.me();
         let locale = self.locale;
 
+        let local_sound = self.local_sticker_sound(&path);
+        let archived_sound = if local_sound.is_none() {
+            self.sticker_sound(&path)
+        } else {
+            None
+        };
+        let (previous, turn) = self.send_turn(&chat);
+        let uploading = Uploading::new(
+            self.events.clone(),
+            self.waker.clone(),
+            turn.gate.clone(),
+            chat.clone(),
+            "Sticker".into(),
+        );
         tokio::spawn(async move {
             let outcome = async {
                 let bytes = tokio::fs::read(&path)
                     .await
                     .map_err(|error| error.to_string())?;
-                let prepared = prepare_sticker(&client, bytes).await?;
+                let mut prepared = prepare_sticker(&client, bytes).await?;
+                if uploading.cancelled() {
+                    return Err(UPLOAD_CANCELLED.to_owned());
+                }
+                if let Some(path) = local_sound {
+                    let audio = prepare_local_sticker_audio(&client, path, &uploading).await?;
+                    attach_sticker_sound(&mut prepared, audio)?;
+                } else if let Some(sound) = archived_sound {
+                    let audio = sound.upload(&client, &dir).await?;
+                    attach_sticker_sound(&mut prepared, audio)?;
+                }
+                if uploading.cancelled() {
+                    return Err(UPLOAD_CANCELLED.to_owned());
+                }
                 quoted_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new(), quote).await
             }
             .await;
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
             match outcome {
-                Ok((row, raw)) => {
+                Ok((mut row, raw)) => {
+                    row.timestamp = crate::util::now();
                     let _ = commands.send(Command::Outbound {
                         chat,
                         row: Box::new(row),
                         raw,
-                        turn: None,
+                        turn: Some(turn),
                     });
                 }
+                Err(_) if uploading.cancelled() => {}
                 Err(error) => {
                     let _ = commands.send(Command::Sent {
                         chat,
@@ -13529,18 +13959,15 @@ impl Worker {
         let Ok(Some(target)) = self.archive.message(&chat, &id) else {
             return;
         };
+        if jid.is_newsletter() {
+            self.react_channel(client, jid, chat, id, emoji);
+            return;
+        }
         let me = self.me();
         if let Ok(Some(updated)) = self.archive.set_reaction(&chat, &id, &me, true, &emoji) {
             self.emit(Event::MessageUpdated(Box::new(updated)));
         }
-        let key = {
-            let mut proto = wa::MessageKey::default();
-            proto.remote_jid = Some(chat.clone());
-            proto.from_me = Some(target.from_me);
-            proto.id = Some(id);
-            proto.participant = (jid.is_group() && !target.from_me).then(|| target.sender.clone());
-            proto
-        };
+        let key = reaction_key(target, jid.is_group());
         tokio::spawn(async move {
             if client.send_reaction_raw(jid, key, &emoji).await.is_err() {
                 log::warn!("could not send a reaction");
@@ -13777,7 +14204,7 @@ fn spell_out_content(content: &mut Content, names: &[(String, String)]) {
 
 fn apply_ephemeral_expiration(message: &mut wa::Message, expiration: Option<u32>) -> Option<u32> {
     let expiration = expiration.filter(|expiration| *expiration > 0)?;
-    message
+    attachment_context_message(message)
         .set_ephemeral_expiration(expiration)
         .then_some(expiration)
 }
@@ -13833,7 +14260,9 @@ async fn send_outgoing(
         }
         let message_id = whatsapp_rust::MessageId::new(&id).map_err(|error| error.to_string())?;
         let mut options = SendOptions::default().with_message_id(message_id);
-        if let Some(expiration) = ephemeral_expiration {
+        if let Some(expiration) = ephemeral_expiration
+            && message.audio_sticker_message.is_unset()
+        {
             options = options.with_ephemeral_expiration(expiration);
         }
         client
@@ -13902,6 +14331,16 @@ fn message_target(message: &wa::Message) -> Option<String> {
         Some(protocol) => protocol.key.as_option().and_then(|key| key.id.clone()),
         None => reaction_target(message),
     }
+}
+
+/// Reactions to another group member's message must name that participant.
+fn reaction_key(target: Message, is_group: bool) -> wa::MessageKey {
+    let mut key = wa::MessageKey::default();
+    key.remote_jid = Some(target.chat);
+    key.from_me = Some(target.from_me);
+    key.id = Some(target.id);
+    key.participant = (is_group && !target.from_me).then_some(target.sender);
+    key
 }
 
 /// The message a reaction names, plain or encrypted.
@@ -14113,6 +14552,28 @@ fn is_same_file(source: &Path, target: &Path) -> bool {
     false
 }
 
+/// Named documents use a directory per message, so two senders can both send
+/// report.pdf without replacing each other's files or changing either name.
+fn attachment_cache_path(
+    dir: &Path,
+    chat: &str,
+    id: &str,
+    mime: &str,
+    file_name: Option<&str>,
+) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let named = file_name.and_then(|name| {
+        let mut identity = Sha256::new();
+        identity.update(chat.as_bytes());
+        identity.update([0]);
+        identity.update(id.as_bytes());
+        let key = crate::settings::hex(&identity.finalize()[..12]);
+        let folder = dir.join("documents").join(key);
+        named_media_path(&folder, mime, name)
+    });
+    named.unwrap_or_else(|| media_path(dir, chat, id, mime, file_name))
+}
+
 /// Reserve each destination atomically, including when another save is racing
 /// us. Checking existence before fs::copy could still overwrite a user's file.
 fn save_album_copy(source: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
@@ -14282,6 +14743,9 @@ fn outgoing_location(
 
 /// Extracts quote and mention context from a message.
 fn context_of(base: &wa::Message) -> Option<&wa::ContextInfo> {
+    if let Some(body) = channels::question_body(base) {
+        return context_of(body);
+    }
     if let Some(inner) = bot_replies::invoked(base) {
         return context_of(inner);
     }
@@ -14362,6 +14826,7 @@ fn forwarded_of(base: &wa::Message) -> bool {
 
 /// Extracts the attachment or link-preview thumbnail.
 fn thumbnail_of(base: &wa::Message) -> Option<Vec<u8>> {
+    let base = channels::question_body(base).unwrap_or(base);
     let bytes = if let Some(image) = base.image_message.as_option() {
         image.jpeg_thumbnail.clone()
     } else if let Some(video) = base
@@ -14508,18 +14973,66 @@ fn live_location_newer(share: &Message, incoming: &Content) -> bool {
 /// Message -> StickerMessage. Use the same extraction for both
 /// classification and downloads.
 fn sticker_of(base: &wa::Message) -> Option<&wa::message::StickerMessage> {
-    base.sticker_message.as_option().or_else(|| {
-        [&base.lottie_sticker_message, &base.audio_sticker_message]
-            .into_iter()
-            .find_map(|wrapper| {
-                wrapper
-                    .as_option()?
-                    .message
-                    .as_option()?
-                    .sticker_message
-                    .as_option()
-            })
-    })
+    let sticker = base.get_base_message().sticker_message.as_option()?;
+    // Other associated children belong to their parent (for example a motion
+    // photo's clip). A self-contained sound sticker carries its own picture
+    // and audio together and can be displayed on its own.
+    if base.associated_child_message.is_set()
+        && !matches!(
+            sticker.audio,
+            Some(wa::message::sticker_message::Audio::AudioMessage(_))
+        )
+    {
+        return None;
+    }
+    Some(sticker)
+}
+
+fn sticker_mime<'a>(base: &wa::Message, sticker: &'a wa::message::StickerMessage) -> &'a str {
+    if base.lottie_sticker_message.is_set() || sticker.is_lottie == Some(true) {
+        "application/was"
+    } else {
+        sticker
+            .mimetype
+            .as_deref()
+            .filter(|mime| !mime.trim().is_empty())
+            .unwrap_or("image/webp")
+    }
+}
+
+/// Keeps envelopes whose fields ZapFast needs before taking the inner body.
+fn message_envelope(mut message: &wa::Message) -> &wa::Message {
+    loop {
+        if message.associated_child_message.is_set()
+            || message.question_message.is_set()
+            || message.question_reply_message.is_set()
+            || message.bot_invoke_message.is_set()
+            || message.lottie_sticker_message.is_set()
+            || message.audio_sticker_message.is_set()
+        {
+            return message;
+        }
+        let inner = message
+            .device_sent_message
+            .as_option()
+            .and_then(|wrapper| wrapper.message.as_option())
+            .or_else(|| {
+                [
+                    &message.ephemeral_message,
+                    &message.view_once_message,
+                    &message.view_once_message_v2,
+                    &message.view_once_message_v2_extension,
+                    &message.document_with_caption_message,
+                    &message.edited_message,
+                ]
+                .into_iter()
+                .find_map(|outer| outer.as_option()?.message.as_option())
+            });
+        let Some(inner) = inner else {
+            return message.base_message();
+        };
+        message = inner;
+    }
 }
 
 /// The sound an audio sticker carries.
@@ -14537,7 +15050,7 @@ fn sticker_audio_of(base: &wa::Message) -> Option<&wa::message::AudioMessage> {
 /// The message inside the wrappers that only carry another copy of it: the
 /// device-sent copy, then the disappearing, view-once, document-with-caption
 /// and edit wrappers, peeled once each in that order. whatsapp-rust's
-/// `get_base_message` peels every future-proof wrapper since its #2076,
+/// `base_message` peels every future-proof wrapper since its #2076,
 /// among them the associated child that makes a message a motion photo's clip
 /// or an HD copy, a group status mention, and a bot invocation, all of which
 /// are read from the message holding the wrapper here.
@@ -14571,7 +15084,7 @@ impl BaseMessage for wa::Message {
 }
 
 fn classify(message: &wa::Message) -> Option<Content> {
-    let content = classify_base(message.base_message())?;
+    let content = classify_base(message_envelope(message))?;
     // Interactive messages travel in the same wrapper, so only media turns
     // into a placeholder.
     if message.is_view_once()
@@ -14590,6 +15103,9 @@ fn classify(message: &wa::Message) -> Option<Content> {
 fn classify_base(base: &wa::Message) -> Option<Content> {
     if let Some(inner) = bot_replies::invoked(base) {
         return classify_base(inner);
+    }
+    if let Some(question) = channels::question_content(base) {
+        return Some(question);
     }
     if let Some(text) = base.text_content() {
         let preview = base.extended_text_message.as_option().and_then(|extended| {
@@ -14683,21 +15199,12 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         });
     }
     if let Some(sticker) = sticker_of(base) {
-        let lottie = base.lottie_sticker_message.is_set()
-            || sticker.is_lottie.unwrap_or(false)
-            || sticker.mimetype.as_deref() == Some("application/was");
-        let mut attachment = media(
-            sticker.mimetype.as_ref(),
-            sticker.file_length,
-            sticker.width,
-            sticker.height,
-        );
-        if lottie {
-            attachment.mime = "application/was".to_owned();
-        }
+        let mime = sticker_mime(base, sticker);
+        let mut attachment = media(None, sticker.file_length, sticker.width, sticker.height);
+        attachment.mime = mime.to_owned();
         return Some(Content::Sticker {
             media: attachment,
-            animated: lottie || sticker.is_animated.unwrap_or(false),
+            animated: mime == "application/was" || sticker.is_animated.unwrap_or(false),
             audio: sticker_audio_of(base).map(|_| Default::default()),
         });
     }
@@ -14776,8 +15283,8 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
     if base.group_invite_message.is_set() {
         return unsupported("group invite");
     }
-    if base.event_message.is_set() {
-        return unsupported("event");
+    if let Some(event) = base.event_message.as_option() {
+        return Some(attachments::event_content(event));
     }
     if let Some(pack) = base.sticker_pack_message.as_option() {
         return Some(stickers::sticker_pack_content(pack));
@@ -15508,6 +16015,51 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
     })
 }
 
+async fn prepare_local_sticker_audio(
+    client: &Client,
+    path: PathBuf,
+    uploading: &Uploading,
+) -> Result<wa::message::AudioMessage, String> {
+    let (bytes, seconds) = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let samples = crate::voice::decode(&bytes)?;
+        let seconds = (samples.len() as u32).div_ceil(crate::voice::RATE);
+        Ok::<_, String>((bytes, seconds))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let upload = upload_media(client, bytes, MediaType::Audio, Some(uploading)).await?;
+    let mut options = AudioOptions::default()
+        .with_mimetype("audio/ogg; codecs=opus".to_owned())
+        .with_ptt(false);
+    options.duration_seconds = Some(seconds);
+    audio_message(upload, options)
+        .audio_message
+        .take()
+        .ok_or_else(|| "Could not encode the sticker audio".to_owned())
+}
+
+/// Carries the freshly uploaded sound with the sticker for WhatsApp clients.
+fn attach_sticker_sound(
+    prepared: &mut Prepared,
+    audio: wa::message::AudioMessage,
+) -> Result<(), String> {
+    let (Some(sticker), Content::Sticker { audio: slot, .. }) = (
+        prepared.message.sticker_message.as_option_mut(),
+        &mut prepared.content,
+    ) else {
+        return Err("Could not attach sound to the sticker".to_owned());
+    };
+    sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+        audio,
+    )));
+    *slot = Some(Default::default());
+    let mut wrapper = wa::message::FutureProofMessage::default();
+    wrapper.message = MessageField::some(std::mem::take(&mut prepared.message));
+    prepared.message.audio_sticker_message = MessageField::some(wrapper);
+    Ok(())
+}
+
 fn percent_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
@@ -15793,10 +16345,21 @@ fn attach_quote(
     let Some((context, shown)) = quote else {
         return Ok(None);
     };
-    if !message.set_context_info(context) {
+    if !attachment_context_message(message).set_context_info(context) {
         return Err("Could not attach the reply context".to_owned());
     }
     Ok(Some(shown))
+}
+
+fn attachment_context_message(message: &mut wa::Message) -> &mut wa::Message {
+    match message.audio_sticker_message.as_option() {
+        Some(wrapper) if wrapper.message.is_set() => message
+            .audio_sticker_message
+            .as_option_mut()
+            .and_then(|wrapper| wrapper.message.as_option_mut())
+            .expect("the wrapper contains a message"),
+        _ => message,
+    }
 }
 
 /// Mentions people in an attachment, keeping a reply context it carries.
@@ -15885,14 +16448,14 @@ pub(super) async fn file_outbound(
         };
         None
     } else {
-        let path = media_path(
+        let path = attachment_cache_path(
             dir,
             chat,
             &id,
             &prepared.mime,
             prepared.file_name.as_deref(),
         );
-        tokio::fs::create_dir_all(dir)
+        tokio::fs::create_dir_all(path.parent().unwrap_or(dir))
             .await
             .map_err(|error| error.to_string())?;
         tokio::fs::write(&path, &prepared.bytes)
@@ -15947,6 +16510,25 @@ fn parse_history(compressed: &[u8]) -> Result<ParsedHistory, String> {
         chats.push(parse_conversation(conversation));
     }
     let remainder = stream.remainder().map_err(|error| error.to_string())?;
+    let status_count = remainder.status_v3_messages.len();
+    if status_count != 0
+        || remainder.sync_type == wa::history_sync::HistorySyncType::INITIAL_STATUS_V3
+    {
+        let mut conversation = wa::Conversation::default();
+        conversation.id = "status@broadcast".into();
+        let mut parsed = parse_conversation(conversation);
+        parsed.statuses.extend(
+            remainder
+                .status_v3_messages
+                .iter()
+                .filter_map(status::from_web),
+        );
+        log::info!(
+            "status history received: {status_count} entries, {} parsed",
+            parsed.statuses.len()
+        );
+        chats.push(parsed);
+    }
     let push_names = remainder
         .pushnames
         .iter()
@@ -16013,7 +16595,12 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
     let mut clips = Vec::new();
     let mut pins = Vec::new();
     let mut newest = 0;
+    let mut statuses = Vec::new();
     for entry in &conversation.messages {
+        if conversation.id == "status@broadcast" {
+            statuses.extend(entry.message.as_option().and_then(status::from_web));
+            continue;
+        }
         let Some(info) = entry.message.as_option() else {
             diagnostics.missing_envelope += 1;
             continue;
@@ -16139,7 +16726,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             None => (id, edited, None),
         };
         read_attached_history_pins(info, &id, &mut diagnostics, &mut pins);
-        let base = message.base_message();
+        let base = message_envelope(message);
         if let Some(protocol) = base.protocol_message.as_option() {
             if protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
                 diagnostics.invalid_edits += 1;
@@ -16307,7 +16894,12 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
                 status = Delivery::Delivered;
             }
         }
-        let quoted = history_quote(base);
+        let quoted = conversation
+            .id
+            .ends_with("@newsletter")
+            .then(|| channels::question_quote(base, |_| None))
+            .flatten()
+            .or_else(|| history_quote(base));
         let reactions = info
             .reactions
             .iter()
@@ -16391,6 +16983,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         });
     ParsedChat {
         diagnostics,
+        statuses,
         id: conversation.id.clone(),
         name: non_empty(&conversation.display_name).or_else(|| non_empty(&conversation.name)),
         unread: conversation.unread_count,
@@ -17840,6 +18433,20 @@ mod tests {
             };
             assert_ne!(path('1'), path('2'), "{name:?}");
         }
+    }
+
+    #[test]
+    fn cached_documents_keep_their_names_without_target_collisions() {
+        let dir = Path::new("/cache/media");
+        let cached = |chat, id| {
+            attachment_cache_path(dir, chat, id, "application/pdf", Some(r"..\Résumé.pdf"))
+        };
+        let first = cached("chat-one", "message");
+        assert_eq!(first.file_name().unwrap(), "Résumé.pdf");
+        assert!(first.starts_with(dir.join("documents")));
+        assert_ne!(first, cached("chat-two", "message"));
+        assert_ne!(first, cached("chat-one", "next"));
+        assert_eq!(first, cached("chat-one", "message"));
     }
 
     #[test]
@@ -22864,6 +23471,11 @@ mod receipt_tests {
             presence_in_flight: false,
             presence_refresh_pending: false,
             presence_generation: 0,
+            community_query: None,
+            community_generation: 0,
+            community_refresh_again: false,
+            channel_loaded: HashSet::new(),
+            statuses: Default::default(),
             channel_list_generation: 0,
             pending_older: HashMap::new(),
             older_warned: HashSet::new(),
@@ -24738,7 +25350,6 @@ mod receipt_tests {
         worker.store_plain_reaction(
             PEER,
             PEER,
-            false,
             &{
                 let mut proto = wa::message::ReactionMessage::default();
                 proto.key = MessageField::some({
@@ -24749,7 +25360,7 @@ mod receipt_tests {
                 proto.text = Some("❤️".into());
                 proto
             },
-            102,
+            &MessageInfo::default(),
         );
         assert!(changes(&events).is_empty(), "a page, a receipt, a reaction");
         // A document imported from the phone's history.
@@ -24878,6 +25489,107 @@ mod receipt_tests {
     }
 
     #[test]
+    fn outgoing_reaction_keys_identify_the_original_message_and_group_author() {
+        let direct = reaction_key(incoming("direct", 1), false);
+        assert_eq!(direct.remote_jid.as_deref(), Some(PEER));
+        assert_eq!(direct.id.as_deref(), Some("direct"));
+        assert_eq!(direct.from_me, Some(false));
+        assert_eq!(direct.participant, None);
+
+        let group = reaction_key(
+            Message {
+                chat: "123@g.us".into(),
+                ..incoming("group", 2)
+            },
+            true,
+        );
+        assert_eq!(group.remote_jid.as_deref(), Some("123@g.us"));
+        assert_eq!(group.id.as_deref(), Some("group"));
+        assert_eq!(group.participant.as_deref(), Some(PEER));
+        assert_eq!(group.from_me, Some(false));
+        let own = reaction_key(own_message("own", 3), true);
+        assert_eq!(own.from_me, Some(true));
+        assert_eq!(own.participant, None);
+    }
+
+    #[test]
+    fn only_new_live_reactions_from_others_to_our_messages_notify() {
+        let (mut worker, events, _, _) = worker();
+        worker.archive.ensure_chat(PEER, "Ada").unwrap();
+        for message in [own_message("ours", 10), incoming("theirs", 11)] {
+            worker.archive.insert_message(&message, None).unwrap();
+        }
+        let mut info = MessageInfo {
+            source: MessageSource {
+                chat: PEER.parse().unwrap(),
+                sender: PEER.parse().unwrap(),
+                ..Default::default()
+            },
+            push_name: "Ada".into(),
+            timestamp: whatsapp_rust::wacore::time::from_secs(900).unwrap(),
+            ..Default::default()
+        };
+        let react = |worker: &mut Worker, info: &MessageInfo, id: &str, emoji: &str| {
+            let mut raw = wa::Message::default();
+            let mut reaction = wa::message::ReactionMessage::default();
+            let mut key = wa::MessageKey::default();
+            key.id = Some(id.into());
+            reaction.key = MessageField::some(key);
+            reaction.text = Some(emoji.into());
+            raw.reaction_message = MessageField::some(reaction);
+            worker.ingest(&Arc::new(raw), info);
+        };
+        react(&mut worker, &info, "theirs", "👍");
+        react(&mut worker, &info, "ours", "👍");
+        react(&mut worker, &info, "ours", "👍");
+        react(&mut worker, &info, "ours", "❤️");
+        react(&mut worker, &info, "ours", "");
+        info.source.is_from_me = true;
+        react(&mut worker, &info, "theirs", "🎉");
+        react(&mut worker, &info, "ours", "🎉");
+        info.source.is_from_me = false;
+        info.is_offline = true;
+        react(&mut worker, &info, "ours", "🎉");
+        info.is_offline = false;
+        worker.syncing = true;
+        react(&mut worker, &info, "ours", "😀");
+        worker.syncing = false;
+        worker.apply_history_reaction(
+            PEER,
+            HistoryReaction {
+                target: "ours".into(),
+                sender: Some(PEER.into()),
+                from_me: false,
+                body: HistoryReactionBody::Plain("🔥".into()),
+                sent_at: 800_000,
+            },
+            &HashMap::new(),
+        );
+        worker.privacy_ready = false;
+        react(&mut worker, &info, "ours", "💜");
+
+        let mut notices = Vec::new();
+        for event in events.try_iter() {
+            if let Event::IncomingReaction { message, reaction } = event {
+                assert_eq!(message.id, "ours");
+                assert_eq!(message.timestamp, 10);
+                assert_eq!(reaction.sender, PEER);
+                assert_eq!(reaction.sender_name.as_deref(), Some("Ada"));
+                assert_eq!(reaction.timestamp, 900);
+                notices.push(reaction.emoji);
+            }
+        }
+        assert_eq!(notices, ["👍", "❤️"]);
+        let original = worker.archive.message(PEER, "theirs").unwrap().unwrap();
+        assert!(
+            original
+                .reactions
+                .iter()
+                .any(|r| r.from_me && r.emoji == "🎉")
+        );
+    }
+
+    #[test]
     fn a_reaction_to_our_message_raises_the_chat() {
         let (mut worker, _events, _inbox, _wa) = worker();
         worker.archive.ensure_chat(PEER, "Ada").unwrap();
@@ -24904,7 +25616,7 @@ mod receipt_tests {
                 proto.sender_timestamp_ms = Some(at * 1000);
                 proto
             };
-            worker.store_plain_reaction(PEER, PEER, false, &reaction, at * 1000);
+            worker.store_plain_reaction(PEER, PEER, &reaction, &MessageInfo::default());
         };
 
         react(&mut worker, "theirs", "👍", 500);
@@ -29062,6 +29774,7 @@ mod chat_removal_tests {
     pub(super) fn history(chat: &str, timestamps: &[i64]) -> ParsedHistory {
         ParsedHistory {
             chats: vec![ParsedChat {
+                statuses: Vec::new(),
                 diagnostics: HistoryDiagnostics::default(),
                 id: chat.to_owned(),
                 name: Some("Somebody".into()),
@@ -30769,6 +31482,49 @@ mod lottie_sticker_tests {
     use super::*;
 
     #[test]
+    fn outgoing_sound_sticker_keeps_audio_quote_and_expiration() {
+        let mut message = wa::Message::default();
+        message.sticker_message = MessageField::some(Default::default());
+        let mut prepared = Prepared {
+            content: classify(&message).unwrap(),
+            message,
+            thumbnail: None,
+            bytes: Vec::new(),
+            mime: "image/webp".into(),
+            file_name: None,
+        };
+        let mut audio = wa::message::AudioMessage::default();
+        audio.direct_path = Some("/fixture/sound".into());
+        attach_sticker_sound(&mut prepared, audio).unwrap();
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some("quoted-sticker".into());
+        assert!(attachment_context_message(&mut prepared.message).set_context_info(context));
+        assert_eq!(
+            apply_ephemeral_expiration(&mut prepared.message, Some(86400)),
+            Some(86400)
+        );
+
+        let wire = wa::Message::decode_from_slice(&prepared.message.encode_to_vec()).unwrap();
+        assert!(wire.audio_sticker_message.is_set());
+        assert_eq!(
+            whatsapp_rust::wacore::send::media_type_from_message(&wire),
+            Some("sticker"),
+        );
+        let base = wire.get_base_message();
+        assert!(base.sticker_message.is_set());
+        assert_eq!(
+            sticker_audio_of(base).and_then(|audio| audio.direct_path.as_deref()),
+            Some("/fixture/sound"),
+        );
+        assert_eq!(
+            context_of(base).and_then(|context| context.stanza_id.as_deref()),
+            Some("quoted-sticker")
+        );
+        assert_eq!(base.get_ephemeral_expiration(), Some(86400));
+        assert!(prepared.content.sticker_audio().is_some());
+    }
+
+    #[test]
     fn recognizes_nested_lottie_sticker_and_keeps_its_media_type() {
         let mut sticker = wa::message::StickerMessage::default();
         sticker.mimetype = Some("application/was".to_owned());
@@ -30809,6 +31565,67 @@ mod lottie_sticker_tests {
         ));
         let sound = sticker_audio_of(message.base_message()).expect("sound");
         assert_eq!(sound.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
+    }
+
+    #[test]
+    fn repairs_an_archived_sound_sticker_after_the_old_backfill() {
+        let (mut worker, _, _, _) = super::receipt_tests::worker();
+        let chat = "15550001234@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "Fixture").unwrap();
+        worker.archive.set_meta("wrapped_stickers", "1").unwrap();
+
+        let mut audio = wa::message::AudioMessage::default();
+        audio.direct_path = Some("/fixture/sound".into());
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.is_animated = Some(true);
+        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+            audio,
+        )));
+        let mut picture = wa::Message::default();
+        picture.sticker_message = MessageField::some(sticker);
+        let wrap = |message| {
+            let mut wrapper = wa::message::FutureProofMessage::default();
+            wrapper.message = MessageField::some(message);
+            MessageField::some(wrapper)
+        };
+        let mut nested = wa::Message::default();
+        nested.ephemeral_message = wrap(picture);
+        let mut sound = wa::Message::default();
+        sound.audio_sticker_message = wrap(nested);
+        let mut message = wa::Message::default();
+        message.associated_child_message = wrap(sound);
+        let raw = message.encode_to_vec();
+
+        let unsupported = |id, at| {
+            let mut row = crate::archive::tests::message(chat, id, at, false);
+            row.content = Content::Unsupported {
+                what: "message".into(),
+            };
+            row
+        };
+        worker
+            .archive
+            .insert_message(&unsupported("sound", 10), Some(&raw))
+            .unwrap();
+        worker
+            .archive
+            .insert_message(&unsupported("other", 20), Some(&[]))
+            .unwrap();
+
+        worker.backfill_wrapped_stickers();
+
+        let recovered = worker.archive.message(chat, "sound").unwrap().unwrap();
+        assert!(matches!(
+            recovered.content,
+            Content::Sticker { media, animated: true, audio: Some(_) } if media.mime == "image/webp"
+        ));
+        assert_eq!(worker.archive.raw(chat, "sound").unwrap(), Some(raw));
+        let unrelated = worker.archive.message(chat, "other").unwrap().unwrap();
+        assert!(matches!(unrelated.content, Content::Unsupported { .. }));
+        assert_eq!(
+            worker.archive.meta("wrapped_stickers").unwrap().as_deref(),
+            Some("2")
+        );
     }
 
     #[test]

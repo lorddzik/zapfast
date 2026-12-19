@@ -15,6 +15,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(dialog) = app.dialog.clone() else {
         return;
     };
+    if app.new_chat_in_sidebar() {
+        return;
+    }
     let palette = app.palette;
     let frame = Frame::new()
         .fill(palette.overlay)
@@ -38,6 +41,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmClearMediaCache(_) => 380.0,
                 Dialog::ConfirmLeaveGroup(_) => 380.0,
                 Dialog::PairWithPhone => 380.0,
+                Dialog::CreateSpace(_) | Dialog::NewWhatsAppList | Dialog::MemberTag(_) => {
+                    380.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(180.0))
+                }
+                Dialog::EditStatusPrivacy(_) => {
+                    400.0_f32.min((ui.ctx().content_rect().width() - 56.0).max(1.0))
+                }
                 Dialog::NewContact => 380.0,
                 Dialog::NewChat | Dialog::AddGroupMembers(_) if app.new_group.is_some() => {
                     420.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(1.0))
@@ -63,12 +72,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::StickerMaker => 400.0,
                 Dialog::Forward { .. } => {
                     let width = ui.ctx().content_rect().width();
-                    (width * 0.6)
-                        .clamp(420.0, 760.0)
-                        .min((width - 48.0).max(1.0))
+                    460.0_f32.min((width - 48.0).max(1.0))
                 }
                 Dialog::CreatePoll(_) => 420.0,
                 Dialog::SendLocation(_) => 420.0,
+                Dialog::ShareContact(_) | Dialog::CreateChatEvent(_) => {
+                    380.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(1.0))
+                }
                 Dialog::PollResults { .. }
                 | Dialog::InteractiveList { .. }
                 | Dialog::MessageInfo { .. } => {
@@ -84,6 +94,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             match dialog {
                 Dialog::CreatePoll(chat) => super::polls::create(app, ui, &chat),
                 Dialog::SendLocation(chat) => super::locations::send(app, ui, &chat),
+                Dialog::ShareContact(chat) => super::attachments::share_contact(app, ui, &chat),
+                Dialog::CreateChatEvent(chat) => super::attachments::create_event(app, ui, &chat),
                 Dialog::PollResults { chat, message } => {
                     super::polls::results(app, ui, &chat, &message)
                 }
@@ -93,6 +105,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     button,
                 } => interactive_list(app, ui, &chat, &message, button),
                 Dialog::Labels => super::labels::manager(app, ui, &palette),
+                Dialog::NewWhatsAppList => edit_list_or_tag(app, ui, None),
+                Dialog::MemberTag(chat) => edit_list_or_tag(app, ui, Some(&chat)),
                 Dialog::Shortcuts => shortcuts(app, ui),
                 Dialog::About => about(app, ui),
                 Dialog::ConfirmUnlink => confirm_unlink(app, ui),
@@ -100,6 +114,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmClearMediaCache(id) => confirm_clear_media(app, ui, id),
                 Dialog::ConfirmLeaveGroup(id) => confirm_leave_group(app, ui, &id),
                 Dialog::PairWithPhone => pair_with_phone(app, ui),
+                Dialog::CreateSpace(kind) => create_space(app, ui, kind),
+                Dialog::EditStatusPrivacy(audience) => {
+                    super::status::edit_privacy(app, ui, audience)
+                }
                 Dialog::NewContact => new_contact(app, ui),
                 Dialog::NewChat => new_chat(app, ui),
                 Dialog::UnlockLockedChats => unlock_locked_chats(app, ui),
@@ -163,6 +181,46 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
     }
     if response.should_close() {
+        app.actions.push(Action::CloseDialog);
+    }
+}
+
+fn create_space(app: &mut App, ui: &mut egui::Ui, kind: crate::model::SpaceKind) {
+    use crate::i18n::gettext;
+
+    let locale = app.locale;
+    let palette = app.palette;
+    let label = gettext(locale, kind.create_label());
+    theme::text(ui, label.as_ref(), theme::bold(20.0), palette.text);
+    let ready = app.can_create_space(kind);
+    ui.add_enabled_ui(ready, |ui| {
+        let name = ui.label(gettext(locale, "Name").as_ref());
+        ui.add(
+            egui::TextEdit::singleline(&mut app.space_name)
+                .desired_width(ui.available_width())
+                .char_limit(100),
+        )
+        .labelled_by(name.id);
+        let description = ui.label(gettext(locale, "Description (optional)").as_ref());
+        ui.add(
+            egui::TextEdit::multiline(&mut app.space_description)
+                .desired_width(ui.available_width())
+                .desired_rows(3)
+                .char_limit(512),
+        )
+        .labelled_by(description.id);
+        ui.add_enabled_ui(!app.space_name.trim().is_empty(), |ui| {
+            if theme::soft_button(ui, &palette, Some(Icon::Plus), &label, true).clicked() {
+                app.actions.push(Action::CreateSpace(kind));
+            }
+        });
+    });
+    if app.space_creating == Some(kind) {
+        ui.spinner();
+    } else if !app.is_connected() {
+        ui.label(gettext(locale, "Connect to WhatsApp to continue").as_ref());
+    }
+    if ui.button(gettext(locale, "Close").as_ref()).clicked() {
         app.actions.push(Action::CloseDialog);
     }
 }
@@ -487,16 +545,124 @@ fn confirm_lock_chat(app: &mut App, ui: &mut egui::Ui, id: &str) {
     });
 }
 
-fn new_chat(app: &mut App, ui: &mut egui::Ui) {
+fn edit_list_or_tag(app: &mut App, ui: &mut egui::Ui, chat: Option<&str>) {
+    use crate::i18n::gettext;
+    let locale = app.locale;
+    let palette = app.palette;
+    let (heading, label, limit) = if chat.is_some() {
+        (
+            gettext(locale, "Your member tag"),
+            gettext(locale, "Member tag"),
+            crate::model::MEMBER_TAG_LIMIT,
+        )
+    } else {
+        (
+            gettext(locale, "New WhatsApp list"),
+            gettext(locale, "List name"),
+            crate::archive::NAME_LIMIT,
+        )
+    };
+    title(ui, app, &heading);
+    if chat.is_some() {
+        ui.label(gettext(locale, "Leave the tag blank to remove it from this group.").as_ref());
+    }
+    let pending = chat.is_some() && app.member_tag_pending.is_some();
+    let enabled = app.is_connected() && !pending;
+    let draft = if chat.is_some() {
+        &mut app.member_tag_draft
+    } else {
+        &mut app.label_name
+    };
+    let label = ui.label(label.as_ref());
+    let response = ui
+        .add_enabled(
+            enabled,
+            egui::TextEdit::singleline(draft)
+                .char_limit(limit)
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(label.id);
+    if enabled && ui.memory(|memory| memory.focused().is_none()) {
+        response.request_focus();
+    }
+    let text = draft.trim().to_owned();
+    let valid = enabled && (chat.is_some() || !text.is_empty());
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled_ui(valid, |ui| {
+                theme::pill_button(ui, &palette, &gettext(locale, "Save"), true)
+            })
+            .inner
+            .clicked()
+            || (valid
+                && response.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+        {
+            app.actions.push(if let Some(chat) = chat {
+                Action::SetMemberTag {
+                    chat: chat.to_owned(),
+                    tag: text,
+                }
+            } else {
+                Action::CreateWhatsAppList(text)
+            });
+        }
+        if theme::pill_button(ui, &palette, &gettext(locale, "Cancel"), false).clicked() {
+            app.actions.push(Action::CloseDialog);
+        }
+        if pending {
+            ui.spinner();
+        }
+    });
+}
+
+pub(super) fn new_chat(app: &mut App, ui: &mut egui::Ui) {
     // Making a group turns the same dialog into its steps.
     if app.new_group.is_some() {
         super::new_group::show(app, ui);
         return;
     }
     let palette = app.palette;
-    title(ui, app, &crate::i18n::gettext(app.locale, "New chat"));
+    if app.new_chat_in_sidebar() {
+        ui.horizontal(|ui| {
+            if theme::icon_button(
+                ui,
+                Icon::ArrowLeft,
+                18.0,
+                palette.secondary,
+                palette.text,
+                &crate::i18n::gettext(app.locale, "Back to chats"),
+            )
+            .clicked()
+            {
+                app.actions.push(Action::CloseDialog);
+            }
+            theme::text(
+                ui,
+                crate::i18n::gettext(app.locale, "New chat"),
+                theme::bold(18.0),
+                palette.text,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::icon_button(
+                    ui,
+                    Icon::Keyboard,
+                    18.0,
+                    palette.secondary,
+                    palette.text,
+                    &crate::i18n::gettext(app.locale, "Enter a phone number"),
+                )
+                .clicked()
+                {
+                    app.actions.push(Action::ShowDialog(Dialog::NewContact));
+                }
+            });
+        });
+    } else {
+        title(ui, app, &crate::i18n::gettext(app.locale, "New chat"));
+    }
     let width = ui.available_width();
-    let search_hint = crate::i18n::gettext(app.locale, "Search contacts");
+    let search_hint = crate::i18n::gettext(app.locale, "Search by name or number");
     let field = egui::Id::unique("new-chat-search");
     // Enter opens the first match the list highlights. It is taken before
     // the field reads the key, so the field does not lose focus first. The
@@ -518,7 +684,7 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
         search.request_focus();
     }
     let needle = crate::util::search_key(app.new_chat_search.trim());
-    let contacts = contact_choices(app, &needle);
+    let contacts = saved_contact_choices(app, &needle);
     let offer_self = app.offers_self(&needle);
     if let Some(contact) = contacts
         .first()
@@ -539,10 +705,14 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
     } else {
         contacts.len() + usize::from(offer_self)
     };
-    let rows = 2 + listed;
+    let rows = 3 + listed;
     let spacing = ui.spacing().item_spacing.y;
     let content_height = rows as f32 * theme::ROW_HEIGHT + (rows - 1) as f32 * spacing;
-    let room = (ui.ctx().content_rect().height() - 280.0).clamp(100.0, 420.0);
+    let room = if app.new_chat_in_sidebar() {
+        ui.available_height().max(1.0)
+    } else {
+        (ui.ctx().content_rect().height() - 280.0).clamp(100.0, 420.0)
+    };
     let list_height = content_height.min(room);
     egui::ScrollArea::vertical()
         .id_salt("new-chat-contacts")
@@ -559,6 +729,21 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
             if super::chats::action_row(app, ui, Icon::Plus, &add_contact).clicked() {
                 app.actions.push(Action::ShowDialog(Dialog::NewContact));
             }
+            if app.is_connected()
+                && super::chats::action_row(
+                    app,
+                    ui,
+                    Icon::Users,
+                    &crate::i18n::gettext(app.locale, "New community"),
+                )
+                .clicked()
+            {
+                app.actions
+                    .push(Action::Open(crate::model::Page::Communities));
+                app.actions.push(Action::ShowDialog(Dialog::CreateSpace(
+                    crate::model::SpaceKind::Community,
+                )));
+            }
             if offer_self {
                 super::chats::self_row(app, ui);
             }
@@ -573,13 +758,53 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
                     palette.secondary,
                 );
             }
+            let mut section = None;
             for (index, contact) in contacts.into_iter().enumerate() {
+                if needle.is_empty() {
+                    let initial = crate::util::search_key(&app.display_name(&contact.id))
+                        .chars()
+                        .next()
+                        .filter(|ch| ch.is_alphabetic())
+                        .unwrap_or('#')
+                        .to_uppercase()
+                        .to_string();
+                    if section.as_ref() != Some(&initial) {
+                        ui.add_space(5.0);
+                        theme::text(ui, &initial, theme::semibold(12.0), palette.secondary);
+                        section = Some(initial);
+                    }
+                }
                 let selected = index == 0 && !needle.is_empty();
                 ui.push_id(&contact.id, |ui| {
                     super::chats::contact_row(app, ui, &contact, selected)
                 });
             }
         });
+}
+
+pub(crate) fn saved_contact_choices(app: &App, needle: &str) -> Vec<crate::model::Contact> {
+    let mut contacts: Vec<_> = app
+        .contacts
+        .values()
+        .filter(|contact| {
+            app.is_saved_contact(&contact.id)
+                && app.me.as_deref() != Some(contact.id.as_str())
+                && !app.chat(&contact.id).is_some_and(|chat| chat.locked)
+                && (crate::util::search_matches(
+                    &crate::util::search_key(&app.display_name(&contact.id)),
+                    needle,
+                ) || crate::model::phone_of(&contact.id)
+                    .is_some_and(|phone| phone.contains(needle)))
+        })
+        .cloned()
+        .collect();
+    contacts.sort_by_cached_key(|contact| {
+        (
+            crate::util::search_key(&app.display_name(&contact.id)),
+            contact.id.clone(),
+        )
+    });
+    contacts
 }
 
 /// The people New chat and New call offer, by name: the contacts and the
@@ -623,11 +848,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
     let palette = app.palette;
     ui.spacing_mut().item_spacing.y = 4.0;
     let height = ui.ctx().content_rect().height();
-    ui.set_height(
-        (height * 0.8)
-            .clamp(300.0, 800.0)
-            .min((height - 48.0).max(1.0)),
-    );
+    ui.set_height(620.0_f32.min((height - 48.0).max(1.0)));
     let heading = if messages.len() == 1 {
         crate::i18n::gettext(app.locale, "Forward message").into_owned()
     } else {
@@ -670,9 +891,14 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for id in &app.forward_recipients {
-                    if let Some(chat) = app.chat(id) {
-                        theme::text(ui, app.chat_title(chat), theme::regular(14.0), palette.text);
-                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(app.chat_title_of(id))
+                                .font(theme::regular(14.0))
+                                .color(palette.text),
+                        )
+                        .truncate(),
+                    );
                 }
             });
         #[cfg(any(test, feature = "demo"))]
@@ -693,7 +919,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
         &palette,
         egui::Id::unique("forward-search"),
         &mut app.forward_search,
-        crate::i18n::gettext(app.locale, "Search chats").as_ref(),
+        crate::i18n::gettext(app.locale, "Search name or number").as_ref(),
         width,
     );
     if ui.memory(|memory| memory.focused().is_none()) {
@@ -701,78 +927,105 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
     }
     ui.add_space(4.0);
 
-    let needle = crate::util::search_key(app.forward_search.trim());
-    let mut chats: Vec<_> = app
-        .chats
-        .iter()
-        .filter(|chat| forwardable(chat) && !app.blocklist.contains(&chat.id))
-        .filter(|chat| forward_matches(&app.chat_title(chat), chat.phone(), &needle))
-        .cloned()
-        .collect();
-    chats.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
-
-    let row_height = 52.0;
+    let rows = forward_rows(app);
+    let row_height = 46.0;
     let max_height = (footer_rect.top() - ui.cursor().top() - 8.0).max(1.0);
     // With room for one recipient a click swaps it; otherwise a full list
     // takes no more.
     let full = app.forward_limit > 1 && app.forward_recipients.len() >= app.forward_limit;
 
-    let list = egui::ScrollArea::vertical()
+    let mut scroll = egui::ScrollArea::vertical()
         .id_salt("forward-chats")
         .max_height(max_height)
         .min_scrolled_height(0.0)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_height, chats.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for chat in &chats[range] {
-                let title = app.chat_title(chat);
+        .auto_shrink([false, false]);
+    if search.changed() {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let list = if rows.is_empty() {
+        scroll.show(ui, |ui| {
+            theme::text(
+                ui,
+                crate::i18n::gettext(app.locale, "No writable chats found"),
+                theme::regular(13.5),
+                palette.secondary,
+            );
+        })
+    } else {
+        scroll.show_rows(ui, row_height, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                let (id, title) = match row {
+                    ForwardRow::Recipient { id, title } => (id, title),
+                    ForwardRow::Heading(label) => {
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), row_height),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_min_height(row_height);
+                                ui.add_space(9.0);
+                                theme::text(
+                                    ui,
+                                    crate::i18n::gettext(app.locale, label),
+                                    theme::medium(12.5),
+                                    palette.secondary,
+                                );
+                            },
+                        );
+                        continue;
+                    }
+                };
+                let selected = app.forward_recipients.contains(id);
+                let blocked = full && !selected;
+                let sense = if blocked {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                };
                 let (rect, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_height), sense);
                 theme::reveal_focus(&response);
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::Role::Button,
-                        ui.is_enabled(),
-                        app.forward_recipients.contains(&chat.id),
-                        &title,
+                        !blocked && ui.is_enabled(),
+                        selected,
+                        title,
                     )
                 });
                 #[cfg(any(test, feature = "demo"))]
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::unique(("forward-recipient", &chat.id)), rect)
+                    data.insert_temp(egui::Id::unique(("forward-recipient", id)), rect)
                 });
-                let selected = app.forward_recipients.contains(&chat.id);
-                let blocked = full && !selected;
                 if ui.is_rect_visible(rect) {
                     if (response.hovered() && !blocked) || selected {
                         super::widgets::dialog_row_highlight(ui, rect, palette.surface_hover);
                     }
                     let check = egui::Rect::from_center_size(
-                        pos2(rect.right() - 18.0, rect.center().y),
+                        pos2(rect.left() + 18.0, rect.center().y),
                         egui::Vec2::splat(20.0),
                     );
                     if super::widgets::round_check(
-                        ui, &palette, check, &chat.id, selected, !blocked, &title,
+                        ui, &palette, check, id, selected, !blocked, title,
                     ) {
-                        app.actions
-                            .push(Action::ToggleForwardRecipient(chat.id.clone()));
+                        app.actions.push(Action::ToggleForwardRecipient(id.clone()));
                     }
                     let avatar = egui::Rect::from_center_size(
-                        pos2(rect.left() + 23.0, rect.center().y),
-                        egui::Vec2::splat(38.0),
+                        pos2(rect.left() + 56.0, rect.center().y),
+                        egui::Vec2::splat(34.0),
                     );
-                    let picture = app.avatar(&chat.id);
+                    let picture = app.avatar(id);
                     super::widgets::paint_avatar(
                         ui,
                         &palette,
                         avatar,
-                        &title,
-                        &chat.id,
+                        title,
+                        id,
                         picture.as_deref(),
                     );
                     let line = super::widgets::line(
                         ui,
-                        &title,
+                        title,
                         theme::medium(14.5),
                         palette.text,
                         rect.width() - 90.0,
@@ -785,7 +1038,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
                     };
                     line.paint(
                         ui,
-                        pos2(rect.left() + 50.0, rect.center().y - line.size().y / 2.0),
+                        pos2(rect.left() + 83.0, rect.center().y - line.size().y / 2.0),
                         colour,
                     );
                 }
@@ -795,19 +1048,11 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
                     response.on_hover_cursor(egui::CursorIcon::PointingHand)
                 };
                 if response.clicked() && !blocked {
-                    app.actions
-                        .push(Action::ToggleForwardRecipient(chat.id.clone()));
+                    app.actions.push(Action::ToggleForwardRecipient(id.clone()));
                 }
             }
-            if chats.is_empty() {
-                theme::text(
-                    ui,
-                    crate::i18n::gettext(app.locale, "No writable chats found"),
-                    theme::regular(13.5),
-                    palette.secondary,
-                );
-            }
-        });
+        })
+    };
     #[cfg(any(test, feature = "demo"))]
     ui.ctx().data_mut(|data| {
         data.insert_temp(
@@ -817,6 +1062,77 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
     });
     #[cfg(not(any(test, feature = "demo")))]
     let _ = list;
+}
+
+enum ForwardRow {
+    Heading(&'static str),
+    Recipient { id: String, title: String },
+}
+
+fn forward_rows(app: &App) -> Vec<ForwardRow> {
+    use crate::model::phone_of;
+    use crate::util::search_key;
+
+    let query = app.forward_search.trim();
+    let needle = search_key(query);
+    let digits: String = query.chars().filter(char::is_ascii_digit).collect();
+    let phone_query = !digits.is_empty()
+        && query
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, '+' | '-' | '(' | ')'));
+    let matches = |id: &str, title: &str| {
+        forward_matches(title, None, &needle)
+            || (phone_query && phone_of(id).is_some_and(|phone| phone.contains(&digits)))
+    };
+    let mut recent: Vec<_> = app
+        .chats
+        .iter()
+        .filter(|chat| forwardable(chat) && !app.blocklist.contains(&chat.id))
+        .filter_map(|chat| {
+            let title = app.chat_title(chat);
+            matches(&chat.id, &title).then_some((chat, title))
+        })
+        .collect();
+    recent.sort_by_key(|(chat, _)| std::cmp::Reverse(chat.last_activity));
+    let chat_ids: std::collections::HashSet<_> =
+        app.chats.iter().map(|chat| chat.id.as_str()).collect();
+    let mut contacts: Vec<_> = app
+        .contacts
+        .values()
+        .filter(|contact| {
+            !chat_ids.contains(contact.id.as_str()) && !app.blocklist.contains(&contact.id)
+        })
+        .filter_map(|contact| {
+            let title = forward_contact_name(contact)?;
+            matches(&contact.id, title).then_some((contact.id.as_str(), title))
+        })
+        .collect();
+    contacts.sort_by_cached_key(|(id, title)| (search_key(title), *id));
+
+    let mut rows = Vec::new();
+    if !recent.is_empty() {
+        rows.push(ForwardRow::Heading("Recent chats"));
+        rows.extend(
+            recent
+                .into_iter()
+                .map(|(chat, title)| ForwardRow::Recipient {
+                    id: chat.id.clone(),
+                    title,
+                }),
+        );
+    }
+    if !contacts.is_empty() {
+        rows.push(ForwardRow::Heading("Contacts"));
+        rows.extend(
+            contacts
+                .into_iter()
+                .map(|(id, title)| ForwardRow::Recipient {
+                    id: id.to_owned(),
+                    title: title.to_owned(),
+                }),
+        );
+    }
+    rows
 }
 
 fn forward_footer(app: &mut App, ui: &mut egui::Ui) {
@@ -847,7 +1163,9 @@ fn forward_footer(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let count = app.forward_recipients.len();
-    // Keep the action visible even when the translated count needs truncation.
+    if count == 0 {
+        return;
+    }
     let (label, action) = if count > 1 {
         (
             crate::i18n::gettext(app.locale, "Review recipients"),
@@ -859,38 +1177,47 @@ fn forward_footer(app: &mut App, ui: &mut egui::Ui) {
             Action::ConfirmForward,
         )
     };
-    ui.horizontal(|ui| {
-        let button_width = ui
-            .painter()
-            .layout_no_wrap(label.to_string(), theme::semibold(13.0), palette.on_accent)
-            .size()
-            .x
-            + 36.0;
-        let count_width =
-            (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(1.0);
-        ui.allocate_ui(vec2(count_width, 20.0), |ui| {
-            theme::text(
-                ui,
-                crate::i18n::ngettext(
-                    app.locale,
-                    "{count} recipient selected",
-                    "{count} recipients selected",
-                    count as u32,
-                )
-                .replace("{count}", &count.to_string()),
-                theme::regular(13.5),
-                palette.secondary,
+    let names = app
+        .forward_recipients
+        .iter()
+        .map(|id| app.chat_title_of(id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Frame::new()
+        .fill(palette.surface)
+        .corner_radius(CornerRadius::same(theme::RADIUS))
+        .inner_margin(Margin::symmetric(9, 5))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 38.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if theme::circle_button(
+                        ui,
+                        Icon::Send,
+                        38.0,
+                        palette.accent,
+                        palette.accent_hover,
+                        palette.on_accent,
+                        &label,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(action);
+                    }
+                    ui.add_sized(
+                        vec2(ui.available_width().max(1.0), 38.0),
+                        egui::Label::new(
+                            egui::RichText::new(names)
+                                .font(theme::medium(13.5))
+                                .color(palette.text),
+                        )
+                        .truncate()
+                        .halign(Align::Min),
+                    );
+                },
             );
         });
-        let button = ui
-            .add_enabled_ui(count > 0, |ui| {
-                theme::pill_button(ui, &palette, &label, true)
-            })
-            .inner;
-        if button.clicked() {
-            app.actions.push(action);
-        }
-    });
     // This UI lays out bottom-up: the note sits above the action row.
     let full = app.forward_limit > 1 && app.forward_recipients.len() >= app.forward_limit;
     let limit = if app.forward_limit == 1 {
@@ -929,8 +1256,7 @@ fn forward_footer(app: &mut App, ui: &mut egui::Ui) {
 /// Whether the forward search `needle` (a `search_key`) finds a chat by
 /// its title, ignoring case and accents, or by its number.
 fn forward_matches(title: &str, phone: Option<&str>, needle: &str) -> bool {
-    needle.is_empty()
-        || crate::util::search_key(title).contains(needle)
+    crate::util::search_matches(&crate::util::search_key(title), needle)
         || phone.is_some_and(|phone| phone.contains(needle))
 }
 
@@ -939,6 +1265,17 @@ fn forward_matches(title: &str, phone: Option<&str>, needle: &str) -> bool {
 /// list them outside the locked folder.
 pub(crate) fn forwardable(chat: &crate::model::Chat) -> bool {
     chat.can_send() && !chat.locked
+}
+
+pub(crate) fn forward_contact_name(contact: &crate::model::Contact) -> Option<&str> {
+    if crate::model::phone_of(&contact.id)?.is_empty() {
+        return None;
+    }
+    contact
+        .full_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
 }
 
 fn title(ui: &mut egui::Ui, app: &mut App, label: &str) {
@@ -1013,13 +1350,26 @@ fn shortcut_row(
 }
 
 fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
-    let palette = app.palette;
-    let locale = app.locale;
     title(
         ui,
         app,
         &crate::i18n::gettext(app.locale, "Keyboard shortcuts"),
     );
+    let height = (ui.ctx().content_rect().height() - 190.0).max(120.0);
+    egui::ScrollArea::vertical()
+        .id_salt("shortcuts")
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| shortcut_rows(ui, &app.palette, app.locale));
+    ui.add_space(12.0);
+    shortcut_hints(app, ui);
+}
+
+pub(super) fn shortcut_rows(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    locale: crate::i18n::Locale,
+) {
     // Reserve enough width for the longest shortcut before laying out the rows.
     let keys_width = super::keys::SHORTCUTS
         .iter()
@@ -1035,42 +1385,31 @@ fn shortcuts(app: &mut App, ui: &mut egui::Ui) {
         })
         .fold(0.0, f32::max)
         .ceil();
-    // Two columns in a window wide enough for them; whatever the window
-    // still cannot show scrolls, so the title and the close button stay.
     let width = ui.available_width();
     let columns = if width >= SHORTCUTS_WIDE { 2 } else { 1 };
     let column = (width - SHORTCUTS_GUTTER * (columns - 1) as f32) / columns as f32;
     let per_column = super::keys::SHORTCUTS.len().div_ceil(columns);
-    let height = (ui.ctx().content_rect().height() - 190.0).max(120.0);
-    egui::ScrollArea::vertical()
-        .id_salt("shortcuts")
-        .max_height(height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = SHORTCUTS_GUTTER;
-                for rows in super::keys::SHORTCUTS.chunks(per_column) {
-                    ui.allocate_ui_with_layout(
-                        vec2(column, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(column);
-                            ui.spacing_mut().item_spacing = vec2(18.0, 8.0);
-                            for (keys, what) in rows {
-                                shortcut_row(
-                                    ui,
-                                    &palette,
-                                    keys_width,
-                                    keys,
-                                    &super::keys::does(locale, what),
-                                );
-                            }
-                        },
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = SHORTCUTS_GUTTER;
+        for rows in super::keys::SHORTCUTS.chunks(per_column) {
+            ui.allocate_ui_with_layout(vec2(column, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(column);
+                ui.spacing_mut().item_spacing = vec2(18.0, 8.0);
+                for (keys, what) in rows {
+                    shortcut_row(
+                        ui,
+                        palette,
+                        keys_width,
+                        keys,
+                        &super::keys::does(locale, what),
                     );
                 }
             });
-        });
-    ui.add_space(12.0);
+        }
+    });
+}
+
+pub(super) fn shortcut_hints(app: &mut App, ui: &mut egui::Ui) {
     // The hint bar's × hides it; this brings it back.
     let mut hints = app.settings.show_shortcut_hints;
     if ui
@@ -1389,7 +1728,7 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     if ui.is_rect_visible(area) {
         ui.painter()
             .rect_filled(area, CornerRadius::same(theme::RADIUS), palette.surface);
-        super::widgets::file_image(ui, &draft.source)
+        super::widgets::file_image(ui, draft.video_preview.as_deref().unwrap_or(&draft.source))
             .fit_to_exact_size(picture.size())
             .paint_at(ui, picture);
         let crop = egui::Rect::from_min_size(
@@ -1438,6 +1777,17 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     });
     if side != draft.crop.side {
         draft.crop = draft.crop.resized(side, draft.width, draft.height);
+    }
+    if draft.video_preview.is_some() {
+        theme::text(
+            ui,
+            crate::i18n::gettext(
+                locale,
+                "Uses up to 10 seconds of video and its original audio.",
+            ),
+            theme::regular(13.0),
+            palette.secondary,
+        );
     }
     if draft.transparent {
         ui.horizontal(|ui| {

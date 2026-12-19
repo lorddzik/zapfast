@@ -350,7 +350,6 @@ pub struct StickerPreview {
     pub sound: Option<String>,
 }
 
-/// Longest pack name or publisher shown: WhatsApp's own limit for both.
 const STICKER_LABEL_CHARS: usize = 128;
 
 /// A sender's pack name or publisher as it may be shown: without control or

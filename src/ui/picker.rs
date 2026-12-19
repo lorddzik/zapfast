@@ -701,7 +701,7 @@ fn visible_category(ui: &egui::Ui, scroll_salt: &str, query: &str) -> Option<&'s
         .flatten()
 }
 
-fn emoji_grid(
+pub(super) fn emoji_grid(
     app: &mut App,
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -1463,6 +1463,7 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         locale,
         animate: app.window_focused,
         local: &local,
+        audio: &app.sticker_sounds,
     };
     let mut choices = StickerChoices::default();
     let mut delete_pack = None;
@@ -1622,6 +1623,95 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     }
 }
 
+pub(super) fn status_sticker(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+) -> Option<PathBuf> {
+    search_box(
+        ui,
+        app.locale,
+        palette,
+        "status-sticker-search",
+        &mut app.sticker_search,
+        &gettext(app.locale, "Search by emoji, word, or pack"),
+    );
+    let paths: Vec<_> = if app.sticker_search.trim().is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        app.stickers_saved
+            .iter()
+            .chain(&app.stickers)
+            .chain(app.sticker_packs.iter().flat_map(|pack| &pack.stickers))
+            .chain(&app.stickers_received)
+            .filter(|path| seen.insert(*path))
+            .cloned()
+            .collect()
+    } else {
+        crate::sticker_search::search(
+            &crate::sticker_search::Library {
+                recent: &app.stickers,
+                favorites: &app.stickers_saved,
+                packs: &app.sticker_packs,
+                received: &app.stickers_received,
+                emojis: &app.sticker_emojis,
+            },
+            &app.sticker_search,
+        )
+    };
+    if paths.is_empty() {
+        let label = if app.stickers_pending {
+            "Loading your stickers…"
+        } else if app.sticker_search.trim().is_empty() {
+            "No stickers yet"
+        } else {
+            "No stickers match your search."
+        };
+        ui.label(gettext(app.locale, label).as_ref());
+        return None;
+    }
+    let cell = 54.0;
+    let columns = ((ui.available_width() / cell).floor() as usize).max(1);
+    let mut picked = None;
+    let height = (ui.ctx().content_rect().height() - 185.0).clamp(80.0, 255.0);
+    egui::ScrollArea::vertical()
+        .id_salt("status-stickers")
+        .max_height(height)
+        .show_rows(ui, cell, paths.len().div_ceil(columns), |ui, rows| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            for row in rows {
+                let start = row * columns;
+                let end = (start + columns).min(paths.len());
+                ui.horizontal(|ui| {
+                    for path in &paths[start..end] {
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                ui.is_enabled(),
+                                gettext(app.locale, "Send sticker"),
+                            )
+                        });
+                        theme::reveal_focus(&response);
+                        theme::focus_outline(ui, response.id, rect, 6.0);
+                        paint_tile(
+                            ui,
+                            palette,
+                            path,
+                            rect,
+                            response.hovered(),
+                            app.window_focused,
+                        );
+                        if response.clicked() {
+                            picked = Some(path.clone());
+                        }
+                    }
+                });
+            }
+        });
+    picked
+}
+
 /// The page behind the strip's plus: import packs, start a pack, or make a
 /// sticker from a picture.
 fn add_page(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
@@ -1671,7 +1761,7 @@ fn add_page(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
                 ui,
                 palette,
                 Some(Icon::Image),
-                &gettext(locale, "Make a sticker from a picture…"),
+                &gettext(locale, "Make a sticker from a picture or video…"),
                 false,
             )
             .clicked()
@@ -1820,10 +1910,11 @@ pub fn first_tile_id() -> egui::Id {
 /// What every sticker grid in the tab shares.
 struct GridContext<'a> {
     locale: crate::i18n::Locale,
-    /// Play animated stickers on hover.
+    /// Play visible animated stickers while the window is focused.
     animate: bool,
     /// Local packs a sticker can be filed into.
     local: &'a [StickerPack],
+    audio: &'a std::collections::HashSet<PathBuf>,
 }
 
 /// Sticker tiles. Click sends; right-click saves, removes, or files the tile
@@ -1853,6 +1944,24 @@ fn sticker_grid(
                         .data_mut(|data| data.insert_temp(first_tile_id(), rect));
                 }
                 paint_tile(ui, palette, path, rect, response.hovered(), animate);
+                let has_audio = grid.audio.contains(path);
+                let label = if has_audio {
+                    gettext(grid.locale, "Send audio sticker")
+                } else {
+                    gettext(grid.locale, "Send sticker")
+                };
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label)
+                });
+                if has_audio && ui.is_rect_visible(rect) {
+                    let badge = Rect::from_min_size(rect.min + vec2(5.0, 5.0), Vec2::splat(22.0));
+                    ui.painter().circle_filled(
+                        badge.center(),
+                        badge.width() * 0.5,
+                        egui::Color32::from_black_alpha(215),
+                    );
+                    theme::paint_icon(ui, Icon::StickerAudio, badge, 16.0, egui::Color32::WHITE);
+                }
                 fastframe_ui::Menu::new().show_context(&response, |ui| {
                     // Lottie is receive-only; picker send/favorite/pack
                     // actions currently assume raw WebP bytes.
@@ -1897,8 +2006,7 @@ fn sticker_grid(
     }
 }
 
-/// Draws one sticker tile. Only visible animated stickers decode, and they
-/// keep a still first frame until the focused pointer hovers the tile.
+/// Draws one sticker tile. The image animation has no audio playback.
 fn paint_tile(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -1916,7 +2024,7 @@ fn paint_tile(
     let shown = rect.shrink(4.0);
     let animated = moves(ui.ctx(), path);
     let played = animated
-        && match crate::animation::frame(ui, path, rect, animate && hovered) {
+        && match crate::animation::sticker_tile_frame(ui, path, rect, animate) {
             crate::animation::Frame::Ready(texture) => {
                 let size = texture.resolution_vec2();
                 let scale = (shown.width() / size.x).min(shown.height() / size.y);

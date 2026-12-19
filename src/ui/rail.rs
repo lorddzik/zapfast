@@ -1,6 +1,6 @@
 //! The navigation rail on the left of the chat list, as WhatsApp's desktop
-//! clients have it: Chats, Calls, Updates and Communities at the top;
-//! Starred, Archived and Locked chats (while there are any), Settings and our
+//! clients have it: Chats, Calls, Updates, Communities and Archived chats
+//! at the top; Starred, Locked chats (while there are any), Settings and our
 //! own avatar (the account switcher) at the bottom. While the chat list is
 //! hidden, the chats'
 //! avatars fill the rail between the two, so every chat is still one click
@@ -104,6 +104,8 @@ pub enum Destination {
     Archived,
     Locked,
     Settings,
+    Status,
+    Channels,
 }
 
 impl Destination {
@@ -112,7 +114,13 @@ impl Destination {
         let every = app.page == Page::Chats && app.show_all_unread;
         let chats = app.page == Page::Chats && !app.show_starred && !every;
         match self {
-            Self::Chats => chats && !app.show_archived && !app.locked_folder_open(),
+            Self::Chats | Self::Channels => {
+                chats
+                    && !app.show_archived
+                    && !app.locked_folder_open()
+                    && (self == Self::Channels) == app.channels_view()
+            }
+            Self::Status => app.page == Page::Status,
             Self::Calls => app.page == Page::Calls,
             Self::Updates => app.page == Page::Updates,
             Self::Communities => app.page == Page::Communities,
@@ -155,11 +163,32 @@ impl Destination {
         match self {
             Self::Chats => {
                 to_chats(&mut actions);
+                if app.chat_filter == crate::model::ChatFilter::Channels {
+                    actions.push(Action::SetChatFilter(crate::model::ChatFilter::All));
+                    if app
+                        .current_chat()
+                        .is_some_and(crate::model::Chat::is_channel)
+                    {
+                        actions.push(Action::CloseChat);
+                    }
+                }
                 if app.show_archived {
                     actions.push(Action::ShowArchived(false));
                 }
                 if app.locked_folder {
                     actions.push(Action::CloseLockedFolder);
+                }
+            }
+            Self::Channels => {
+                if !self.lit(app) {
+                    to_chats(&mut actions);
+                    actions.push(Action::Search(String::new()));
+                    actions.push(Action::SetChatFilter(crate::model::ChatFilter::Channels));
+                }
+            }
+            Self::Status => {
+                if !self.lit(app) {
+                    actions.push(Action::Open(Page::Status));
                 }
             }
             Self::Calls => {
@@ -263,7 +292,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         let bottom: Vec<Destination> = [
             Destination::AllUnread,
             Destination::Starred,
-            Destination::Archived,
             Destination::Locked,
             Destination::Settings,
         ]
@@ -274,9 +302,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, hidden: bool) {
         let top = [
             Destination::Chats,
             Destination::Calls,
-            Destination::Updates,
+            Destination::Status,
+            Destination::Channels,
             Destination::Communities,
-        ];
+            Destination::Archived,
+        ]
+        .into_iter()
+        .filter(|destination| destination.offered(app))
+        .collect::<Vec<_>>();
         let minimum = top.len() as f32 * PLATE
             + (top.len() - 1) as f32 * GAP
             + foot
@@ -388,7 +421,12 @@ fn destination_button(
     height: f32,
 ) {
     let lit = destination.lit(app);
-    let mut badge = 0;
+    let badge = match destination {
+        Destination::Chats => app.unread_chats(crate::model::ChatFilter::Unread) as u32,
+        Destination::Calls => app.unseen_calls(),
+        Destination::AllUnread => app.unread_chat_count_everywhere(),
+        _ => 0,
+    };
     let (icon, stop, label) = match destination {
         Destination::Chats => (
             Icon::MessageCircle,
@@ -408,54 +446,53 @@ fn destination_button(
                 super::keys::label("Ctrl+Shift+2")
             ),
         ),
-        Destination::Updates => (
-            Icon::CircleDashed,
-            Stop::Updates,
+        Destination::Status => (
+            Icon::StatusUpdates,
+            Stop::NavStatus,
             format!(
                 "{} ({})",
-                gettext(app.locale, "Updates"),
+                gettext(app.locale, "Status"),
+                super::keys::label("Ctrl+Shift+5")
+            ),
+        ),
+        Destination::Channels => (
+            Icon::Channels,
+            Stop::NavChannels,
+            format!(
+                "{} ({})",
+                gettext(app.locale, "Channels"),
                 super::keys::label("Ctrl+Shift+3")
             ),
         ),
-        Destination::Communities => {
-            badge = app
-                .communities
-                .iter()
-                .map(|c| app.community_unread(c))
-                .sum::<usize>() as u32;
-            (
-                Icon::Users,
-                Stop::Communities,
-                format!(
-                    "{} ({})",
-                    gettext(app.locale, "Communities"),
-                    super::keys::label("Ctrl+Shift+4")
-                ),
-            )
-        }
-        Destination::AllUnread => {
-            // As the app icon counts them: a muted number's chats stay out.
-            badge = app.unread_chat_count_everywhere();
-            (
-                Icon::Inbox,
-                Stop::AllUnread,
-                gettext(app.locale, "Unread in every account").into_owned(),
-            )
-        }
+        Destination::Communities => (
+            Icon::Users,
+            Stop::NavCommunities,
+            format!(
+                "{} ({})",
+                gettext(app.locale, "Communities"),
+                super::keys::label("Ctrl+Shift+4")
+            ),
+        ),
+        Destination::Updates => (
+            Icon::CircleDashed,
+            Stop::Updates,
+            gettext(app.locale, "Updates").into_owned(),
+        ),
+        Destination::AllUnread => (
+            Icon::Inbox,
+            Stop::AllUnread,
+            gettext(app.locale, "Unread in every account").into_owned(),
+        ),
         Destination::Starred => (
             Icon::Star,
             Stop::Starred,
             gettext(app.locale, "Starred messages").into_owned(),
         ),
-        Destination::Archived => {
-            // The count the Archived chip carried: archived chats unread.
-            badge = app.archived_unread() as u32;
-            (
-                Icon::Archive,
-                Stop::Archived,
-                gettext(app.locale, "Archived").into_owned(),
-            )
-        }
+        Destination::Archived => (
+            Icon::Archive,
+            Stop::Archived,
+            gettext(app.locale, "Archived").into_owned(),
+        ),
         Destination::Locked => (
             Icon::Lock,
             Stop::Locked,
@@ -478,7 +515,7 @@ fn destination_button(
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     theme::reveal_focus(&response);
     let spoken = if badge > 0 {
-        format!("{label}, {badge}")
+        crate::a11y::unread_destination(app.locale, &label, badge)
     } else {
         label.clone()
     };

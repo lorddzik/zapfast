@@ -110,31 +110,31 @@ fn status_audience(
 impl Worker {
     /// Reads the live statuses from the archive and hands them to the
     /// Updates page. Statuses older than their 24 hours are forgotten first.
-    pub(super) fn emit_statuses(&mut self) {
+    pub(super) fn emit_updates(&mut self) {
         let before = crate::util::now() - STATUS_LIFE_SECS;
         if let Err(error) = self.archive.prune_statuses(before) {
             log::warn!("could not prune old statuses: {error}");
         }
         let statuses = self.archive.statuses().unwrap_or_default();
-        self.emit(Event::Statuses(statuses));
+        self.emit(Event::Updates(statuses));
     }
 
     /// Files one incoming (or phone-sent) status post.
-    pub(super) fn ingest_status(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) {
+    pub(super) fn ingest_update(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) {
         let sender = if info.source.is_from_me {
             self.me()
         } else {
             self.canonical(&info.source.sender)
         };
         let from_me = info.source.is_from_me || self.is_me(&sender);
-        let base = message.get_base_message();
+        let base = message.base_message();
         // A revoke takes the post back; a reaction is not part of the feed.
         if let Some(protocol) = base.protocol_message.as_option() {
             if protocol.r#type == Some(wa::message::protocol_message::Type::REVOKE)
                 && let Some(target) = protocol.key.as_option().and_then(|key| key.id.clone())
             {
                 let _ = self.archive.remove_status(&target);
-                self.emit_statuses();
+                self.emit_updates();
             }
             return;
         }
@@ -195,7 +195,7 @@ impl Worker {
         if !already_downloaded && let Some(image) = base.image_message.as_option() {
             self.download_status_media(&status.id, &sender, StatusMedia::Image(image.clone()));
         }
-        self.emit_statuses();
+        self.emit_updates();
     }
 
     /// Downloads a status picture or video into the media cache, once at a
@@ -208,7 +208,7 @@ impl Worker {
             // Offline: the viewer offers Try again, as for a failed download.
             self.status_downloads.remove(id);
             let _ = self.archive.set_status_download_failed(id, true);
-            self.emit_statuses();
+            self.emit_updates();
             return;
         };
         let dir = self.dirs.media_cache_dir();
@@ -223,7 +223,7 @@ impl Worker {
                 download_attachment(&client, media.downloadable(), &dir, &path, media.limit()),
             )
             .await;
-            let _ = commands.send(Command::StatusDownloaded {
+            let _ = commands.send(Command::UpdateStatusDownloaded {
                 session,
                 id,
                 result,
@@ -249,7 +249,7 @@ impl Worker {
             // A post whose media cannot be read now offers Try again rather
             // than waiting on a download that never started.
             let _ = self.archive.set_status_download_failed(&id, true);
-            self.emit_statuses();
+            self.emit_updates();
             return;
         };
         let sender = status.sender.clone();
@@ -257,7 +257,7 @@ impl Worker {
     }
 
     /// Files a downloaded status picture or video, or records that it failed.
-    pub(super) fn status_downloaded(&mut self, id: String, result: Result<PathBuf, String>) {
+    pub(super) fn update_downloaded(&mut self, id: String, result: Result<PathBuf, String>) {
         self.status_downloads.remove(&id);
         match result {
             Ok(path) => {
@@ -271,7 +271,7 @@ impl Worker {
                 let _ = self.archive.set_status_download_failed(&id, true);
             }
         }
-        self.emit_statuses();
+        self.emit_updates();
     }
 
     /// The saved contacts a status goes to, from the phone's audience
@@ -362,7 +362,7 @@ impl Worker {
         match target {
             Ok(target) => Some(target),
             Err(error) => {
-                self.emit(Event::StatusFailed { attempt, error });
+                self.emit(Event::UpdateStatusFailed { attempt, error });
                 None
             }
         }
@@ -388,7 +388,7 @@ impl Worker {
                 )
                 .await;
             let command = match result {
-                Ok(sent) => Command::StatusPosted {
+                Ok(sent) => Command::UpdateStatusPosted {
                     session,
                     attempt,
                     id: sent.message_id.to_string(),
@@ -398,7 +398,7 @@ impl Worker {
                     },
                     background: Some(background),
                 },
-                Err(error) => Command::StatusFailed {
+                Err(error) => Command::UpdateStatusFailed {
                     session,
                     attempt,
                     error: error.to_string(),
@@ -446,7 +446,7 @@ impl Worker {
             let command = match send {
                 Ok((sent, width, height)) => {
                     let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                    Command::StatusPosted {
+                    Command::UpdateStatusPosted {
                         session,
                         attempt,
                         id: sent.message_id.to_string(),
@@ -466,7 +466,7 @@ impl Worker {
                         background: None,
                     }
                 }
-                Err(error) => Command::StatusFailed {
+                Err(error) => Command::UpdateStatusFailed {
                     session,
                     attempt,
                     error,
@@ -477,7 +477,7 @@ impl Worker {
     }
 
     /// Files a status we posted, so it shows among our own updates.
-    pub(super) fn status_posted(
+    pub(super) fn update_posted(
         &mut self,
         attempt: u64,
         id: String,
@@ -498,13 +498,13 @@ impl Worker {
         if let Err(error) = self.archive.put_status(&status) {
             log::warn!("could not store our status update: {error}");
         }
-        self.emit(Event::StatusPosted { attempt });
-        self.emit_statuses();
+        self.emit(Event::UpdateStatusPosted { attempt });
+        self.emit_updates();
     }
 
     /// Marks one status viewed here and, when read receipts are on and the
     /// account privacy allows them, tells WhatsApp so its poster sees it.
-    pub(super) fn mark_status_viewed(&mut self, id: String, sender: String, receipts: bool) {
+    pub(super) fn mark_update_viewed(&mut self, id: String, sender: String, receipts: bool) {
         let _ = self.archive.mark_status_viewed(&id);
         if let (Some(client), Ok(jid)) = (self.client.clone(), sender.parse::<Jid>()) {
             let commands = self.commands.clone();
@@ -519,7 +519,7 @@ impl Worker {
                 }
             });
         }
-        self.emit_statuses();
+        self.emit_updates();
     }
 
     /// Picks a picture for a status post with the desktop picker.
@@ -619,7 +619,7 @@ mod tests {
             .expect("there");
         assert!(stored.download_failed, "the viewer offers Try again");
         let told = events.try_iter().any(|event| {
-            matches!(&event, Event::Statuses(statuses)
+            matches!(&event, Event::Updates(statuses)
                 if statuses.iter().any(|status| status.id == "status-video" && status.download_failed))
         });
         assert!(told, "the window hears it");

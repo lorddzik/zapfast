@@ -2,8 +2,7 @@
 //!
 //! Labels never leave this computer. They are not WhatsApp Business labels or
 //! WhatsApp lists: nothing here syncs to the phone and nothing here talks to
-//! the protocol. The tables say `local_` so that a synced kind can live beside
-//! them one day without a clash.
+//! the protocol. WhatsApp lists use separate tables.
 
 use rusqlite::params;
 

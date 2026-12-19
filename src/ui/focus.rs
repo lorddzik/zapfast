@@ -16,8 +16,10 @@ pub enum Stop {
     ReviewRemove(usize),
     ReviewAdd,
     ReviewEdit,
+    ReviewCopy,
+    ReviewSave,
     ReviewClose,
-    PhoneLink(u32),
+    MessageLink(u32),
     /// The chat header's Search, then the search pane's controls in reading
     /// order. The arrows walk its results from the field.
     ChatSearch,
@@ -40,13 +42,17 @@ pub enum Stop {
     Updates,
     Communities,
     AllUnread,
-    Starred,
+    NavStatus,
+    NavChannels,
+    NavCommunities,
     Archived,
+    Starred,
     Locked,
     Settings,
     Profile,
     Back,
     NewChat,
+    ChatMenu,
     Sidebar,
     Search,
     /// The first chip, All, on the chat list and on the Calls page.
@@ -58,6 +64,8 @@ pub enum Stop {
     Favorites,
     Groups,
     Channels,
+    WhatsAppList(usize),
+    MoreFilters,
     /// One chip in the label row, by its position among the labels.
     Label(u8),
     ManageLabels,
@@ -108,21 +116,21 @@ impl TabStop for Response {
     }
 }
 
-/// Register each phone link in draw order so Tab can reach every link,
+/// Register each inline link in draw order so Tab can reach every link,
 /// including multiple wrapped hit regions in a conversation.
-pub(crate) fn phone_link(response: Response) -> Response {
+pub(crate) fn message_link(response: Response) -> Response {
     let index = response.ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Order>(order_id())
             .controls
             .iter()
             .filter_map(|(stop, _)| match stop {
-                Stop::PhoneLink(index) => Some(*index),
+                Stop::MessageLink(index) => Some(*index),
                 _ => None,
             })
             .max()
             .map_or(0, |index| index.saturating_add(1))
     });
-    response.tab_stop(Stop::PhoneLink(index))
+    response.tab_stop(Stop::MessageLink(index))
 }
 
 /// The widget last registered for `stop`, such as an icon button without

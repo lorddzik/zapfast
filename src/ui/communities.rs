@@ -35,8 +35,6 @@ fn members_count_label(locale: Locale, count: usize) -> String {
 
 /// Accent tint for Announcements badges (emerald/teal).
 pub const ANNOUNCEMENTS_COLOR: Color32 = Color32::from_rgb(20, 184, 166);
-/// Accent tint for Community badges on chat cards (cyan-indigo).
-pub const COMMUNITY_COLOR: Color32 = Color32::from_rgb(56, 189, 248);
 
 /// Whether `id` belongs to a locked chat that must stay hidden outside the locked folder.
 fn is_locked(app: &App, id: &str) -> bool {
@@ -74,68 +72,9 @@ fn visible_announcements<'a>(
         .filter(|sg| !is_locked(app, &sg.id))
 }
 
-/// Returns the community or Announcements badge to display on a chat card, if any.
-pub fn chat_badge(app: &App, chat: &Chat) -> Option<(String, Color32)> {
-    if !chat.is_group() {
-        return None;
-    }
-    if app.is_community_announcements(chat) {
-        Some((
-            gettext(app.locale, "Announcements").into_owned(),
-            ANNOUNCEMENTS_COLOR,
-        ))
-    } else {
-        app.community_of_chat(chat)
-            .map(|community| (community.name.clone(), COMMUNITY_COLOR))
-    }
-}
-
-/// Paints a chat row's community badge: a small pill of `color` with the
-/// community's name (or Announcements), at most `max_width` wide, ending at
-/// `right` and centred on `center_y`. Returns its width, or 0 when there is
-/// no room for it.
-pub fn paint_card_badge(
-    ui: &egui::Ui,
-    palette: &Palette,
-    name: &str,
-    color: Color32,
-    max_width: f32,
-    right: f32,
-    center_y: f32,
-) -> f32 {
-    const PILL_HEIGHT: f32 = 18.0;
-    const PAD: f32 = 7.0;
-    let max_text_width = max_width - 2.0 * PAD;
-    if name.is_empty() || max_text_width < 24.0 {
-        return 0.0;
-    }
-    let text = widgets::line(
-        ui,
-        name,
-        theme::medium(10.5),
-        palette.text,
-        max_text_width,
-        1,
-    );
-    let width = text.size().x + 2.0 * PAD;
-    let pill = Rect::from_min_max(
-        pos2(right - width, center_y - PILL_HEIGHT / 2.0),
-        pos2(right, center_y + PILL_HEIGHT / 2.0),
-    );
-    let painter = ui.painter();
-    painter.rect_filled(pill, PILL_HEIGHT / 2.0, color.gamma_multiply(0.16));
-    painter.rect_stroke(
-        pill,
-        PILL_HEIGHT / 2.0,
-        Stroke::new(1.0, color.gamma_multiply(0.38)),
-        egui::StrokeKind::Inside,
-    );
-    text.paint(
-        ui,
-        pos2(pill.left() + PAD, pill.center().y - text.size().y / 2.0),
-        palette.text,
-    );
-    width
+pub(super) fn chat_parent<'a>(app: &'a App, chat: &Chat) -> Option<&'a CommunityInfo> {
+    app.community_of_chat(chat)
+        .filter(|parent| !is_locked(app, &parent.id))
 }
 
 /// Left-pane list of all participating communities and their key groups.
@@ -1300,12 +1239,12 @@ mod tests {
         assert_eq!(visible_ids, vec!["announce@g.us", "sub1@g.us"]);
 
         assert_eq!(
-            chat_badge(&app, &announce).map(|(name, _)| name),
-            Some("Announcements".to_owned())
+            chat_parent(&app, &announce).map(|parent| parent.name.as_str()),
+            Some("Rust Berlin Community")
         );
         assert_eq!(
-            chat_badge(&app, &sub1).map(|(name, _)| name),
-            Some("Rust Berlin Community".to_owned())
+            chat_parent(&app, &sub1).map(|parent| parent.name.as_str()),
+            Some("Rust Berlin Community")
         );
 
         // Render Communities tab list & overview without panicking
@@ -1401,8 +1340,8 @@ mod tests {
 
         // Private chats have no badge; community groups do.
         let dm = Chat::new("15550001111@s.whatsapp.net".into(), "Ada".into());
-        assert!(chat_badge(&app, &dm).is_none());
-        assert!(chat_badge(&app, &app.chats[0]).is_some());
+        assert!(chat_parent(&app, &dm).is_none());
+        assert!(chat_parent(&app, &app.chats[0]).is_some());
 
         // Disambiguates generic "Announcements" titles with the community name.
         assert_eq!(app.chat_title(&app.chats[0]), "Community · Announcements");

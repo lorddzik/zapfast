@@ -148,6 +148,41 @@ impl Archive {
         rows.collect()
     }
 
+    /// A picker copy may be a WebP from the phone or a previous silent send.
+    /// Search for its sound in the same account's visible chat history.
+    pub(crate) fn sticker_sound_sources(
+        &self,
+        path: Option<&std::path::Path>,
+        limit: usize,
+    ) -> Result<Vec<super::ArchivedStickerSound>> {
+        let mut statement = self.connection.prepare(
+            "SELECT chat, id, sender, from_me, json_extract(content, '$.media.path') AS image_path,
+                    json_extract(content, '$.audio.path'), raw
+             FROM messages
+             WHERE json_extract(content, '$.kind') = 'sticker'
+               AND json_type(content, '$.audio') = 'object' AND raw IS NOT NULL
+               AND (from_me OR NOT EXISTS (
+                   SELECT 1 FROM chats WHERE chats.id = messages.chat AND chats.locked))
+             ORDER BY COALESCE(image_path = ?1, 0) DESC, timestamp DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(
+            params![path.map(std::path::Path::to_string_lossy), limit as i64],
+            |row| {
+                Ok(super::ArchivedStickerSound {
+                    chat: row.get(0)?,
+                    id: row.get(1)?,
+                    sender: row.get(2)?,
+                    from_me: row.get(3)?,
+                    image_path: row.get::<_, Option<String>>(4)?.map(Into::into),
+                    audio_path: row.get::<_, Option<String>>(5)?.map(Into::into),
+                    raw: row.get(6)?,
+                })
+            },
+        )?;
+        rows.collect()
+    }
+
     /// Marks a change as delivered to the phone, unless a newer one replaced
     /// it meanwhile, and keeps the references it was sent with.
     pub fn favorite_sticker_pushed(

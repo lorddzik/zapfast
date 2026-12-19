@@ -69,7 +69,36 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         sticker_view_keys(app, ctx);
         return;
     }
+    if let Some(preview) = app.pdf_preview.as_mut() {
+        let editing_text = ctx.text_edit_focused();
+        ctx.input_mut(|input| {
+            if take_plain(input, Key::Escape) {
+                app.actions.push(Action::ClosePdfPreview);
+            } else if !editing_text {
+                if take_plain(input, Key::ArrowLeft) || take_plain(input, Key::PageUp) {
+                    preview.step(-1);
+                } else if take_plain(input, Key::ArrowRight) || take_plain(input, Key::PageDown) {
+                    preview.step(1);
+                }
+            }
+        });
+        return;
+    }
     let editing_text = ctx.text_edit_focused();
+    if app.page == Page::Status
+        && app.selected_status.is_some()
+        && app.dialog.is_none()
+        && !egui::Popup::is_any_open(ctx)
+        && !editing_text
+    {
+        let steps = ctx.input_mut(|input| {
+            i32::from(take_plain(input, Key::ArrowRight))
+                - i32::from(take_plain(input, Key::ArrowLeft))
+        });
+        if steps != 0 {
+            app.actions.push(Action::StepStatus(steps));
+        }
+    }
     let find = find_action(app);
     let archive = archive_action(app);
     let next_account = next_account_action(app);
@@ -190,8 +219,9 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             match take_destination(input) {
                 Some(1) => actions.extend(super::rail::Destination::Chats.actions(app)),
                 Some(2) => actions.extend(super::rail::Destination::Calls.actions(app)),
-                Some(3) => actions.extend(super::rail::Destination::Updates.actions(app)),
+                Some(3) => actions.extend(super::rail::Destination::Channels.actions(app)),
                 Some(4) => actions.extend(super::rail::Destination::Communities.actions(app)),
+                Some(5) => actions.extend(super::rail::Destination::Status.actions(app)),
                 _ => {}
             }
         }
@@ -297,6 +327,14 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::CloseUpdate);
         } else if app.dialog.is_some() {
             actions.push(Action::CloseDialog);
+        } else if app.page == Page::Status
+            && (app.status_composer.is_some() || app.status_media_request.is_some())
+        {
+            actions.push(if app.status_privacy_open {
+                Action::ShowStatusPrivacy(false)
+            } else {
+                Action::CloseStatusComposer
+            });
         } else if app.recording.is_some() {
             actions.push(Action::CancelRecording);
         } else if app.picker.is_some() || app.reaction_target.is_some() {
@@ -307,6 +345,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::CancelSelection);
         } else if app.show_all_unread && app.page == Page::Chats {
             actions.push(Action::ShowAllUnread(false));
+        } else if app.selected_chats.is_some() {
+            actions.push(Action::ToggleChatSelection);
         } else if app.show_starred {
             actions.push(Action::ToggleStarred);
         } else if app.chat_search_visible() && app.chat_search_calendar {
@@ -345,7 +385,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             // overview closes the panel.
             let media = matches!(
                 app.info.as_ref().map(|info| info.view),
-                Some(InfoView::Media(_) | InfoView::Members)
+                Some(InfoView::Media(_) | InfoView::Members | InfoView::Starred)
             );
             actions.push(if media {
                 Action::ShowInfo(InfoView::Overview)
@@ -354,27 +394,32 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             });
         } else if app.page == Page::Wallpaper {
             actions.push(Action::Open(Page::Settings));
+        } else if app.page == Page::Settings && app.status_privacy_open {
+            actions.push(Action::ShowStatusPrivacy(false));
         } else if app.page == Page::Settings && !app.settings_search.is_empty() {
             actions.push(Action::SearchSettings(String::new()));
+        } else if app.page == Page::Settings && app.settings_category.is_some() {
+            actions.push(Action::ShowSettingsCategory(None));
         } else if app.page == Page::Calls && app.new_call {
             actions.push(Action::ShowNewCall(false));
         } else if app.page == Page::Updates && app.status_composing {
-            actions.push(Action::ComposeStatus);
+            actions.push(Action::ComposeUpdateStatus);
         } else if app.page == Page::Updates && app.status_viewer.is_some() {
             actions.push(Action::CloseStatusViewer);
         } else if app.page == Page::Calls && super::narrow(ctx) && app.call_picked() {
             // A narrow window shows the picked call's chat over the history:
             // Escape goes back to it, as the chat's Back does.
             actions.push(Action::CloseChat);
-        } else if app.page == Page::Communities && app.open_chat.is_some() {
+        } else if app.page == Page::Communities && app.current_chat().is_some() {
             actions.push(Action::CloseChat);
-        } else if app.page == Page::Communities && app.selected_community.is_some() {
-            actions.push(Action::SelectCommunity(None));
-        } else if app.page == Page::Settings
-            || app.page == Page::Calls
-            || app.page == Page::Updates
-            || app.page == Page::Communities
-        {
+        } else if app.page == Page::Status && app.status_privacy_open {
+            actions.push(Action::ShowStatusPrivacy(false));
+        } else if app.page == Page::Status && app.selected_status.is_some() {
+            actions.push(Action::CloseStatus);
+        } else if matches!(
+            app.page,
+            Page::Settings | Page::Calls | Page::Status | Page::Communities
+        ) {
             actions.push(Action::Open(Page::Chats));
         } else if search_focused || !app.search.is_empty() {
             if !app.search.is_empty() {
@@ -614,7 +659,7 @@ fn message_keys(app: &mut App, ctx: &egui::Context, chat: &str, id: &str) -> Vec
                 actions.push(Action::Reply(id.to_owned()));
                 actions.push(Action::FocusComposer);
             }
-        } else if let Some(quoted) = &message.quoted
+        } else if let Some(quoted) = message.quoted.as_ref().filter(|quote| !quote.id.is_empty())
             && take_plain_once(input, Key::G)
         {
             // The quote's jump: the list moves to the replied message, once
@@ -726,6 +771,7 @@ fn take_destination(input: &mut egui::InputState) -> Option<u8> {
                 Key::Num2 => Some(2),
                 Key::Num3 => Some(3),
                 Key::Num4 => Some(4),
+                Key::Num5 => Some(5),
                 _ => None,
             };
             return destination.is_none();
@@ -1190,8 +1236,9 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+1..9", "Open a chat by its position in the chat list"),
     ("Ctrl+Shift+1", "Chats"),
     ("Ctrl+Shift+2", "Calls"),
-    ("Ctrl+Shift+3", "Updates"),
+    ("Ctrl+Shift+3", "Channels"),
     ("Ctrl+Shift+4", "Communities"),
+    ("Ctrl+Shift+5", "Status"),
     ("↑", "Edit the previous message (when the input is empty)"),
     ("Enter", "Send (Shift+Enter for a new line)"),
     (
@@ -1269,8 +1316,10 @@ pub fn does(locale: crate::i18n::Locale, what: &'static str) -> std::borrow::Cow
         }
         "Chats" => gettext(locale, "Chats"),
         "Calls" => gettext(locale, "Calls"),
+        "Channels" => gettext(locale, "Channels"),
         "Updates" => gettext(locale, "Updates"),
         "Communities" => gettext(locale, "Communities"),
+        "Status" => gettext(locale, "Status"),
         "Edit the previous message (when the input is empty)" => gettext(
             locale,
             "Edit the previous message (when the input is empty)",

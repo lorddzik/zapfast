@@ -16,6 +16,7 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 
 /// Maximum frame width uploaded to the GPU.
 const MAX_WIDTH: u32 = 320;
+const STICKER_TILE_SIDE: u32 = 128;
 /// Maximum frames kept per animation.
 const MAX_FRAMES: usize = 150;
 /// Time an unseen animation remains decoded.
@@ -143,7 +144,24 @@ pub fn frame_with_cache(
     animate: bool,
     scope: egui::Id,
 ) -> Frame {
-    frame_inner(ui, path, rect, animate, scope)
+    frame_inner(ui, path, rect, animate, scope, MAX_WIDTH)
+}
+
+/// A picker tile has its own cache and decodes at thumbnail size.
+pub(crate) fn sticker_tile_frame(
+    ui: &egui::Ui,
+    path: &Path,
+    rect: egui::Rect,
+    animate: bool,
+) -> Frame {
+    frame_inner(
+        ui,
+        path,
+        rect,
+        animate,
+        egui::Id::unique("sticker-tiles"),
+        STICKER_TILE_SIDE,
+    )
 }
 
 fn frame_inner(
@@ -152,6 +170,7 @@ fn frame_inner(
     rect: egui::Rect,
     animate: bool,
     scope: egui::Id,
+    max_side: u32,
 ) -> Frame {
     // ScrollArea still lays out clipped rows. They must neither start decoders
     // nor keep the window repainting while their pixels are off screen.
@@ -276,7 +295,7 @@ fn frame_inner(
             if !playing.complete {
                 // Keep showing the poster while the other frames decode.
                 if !playing.upgrading {
-                    match start_decode(ctx, &inbox, path, true) {
+                    match start_decode(ctx, &inbox, path, true, max_side) {
                         Start::Started => playing.upgrading = true,
                         Start::Busy => {
                             ctx.request_repaint_after(Duration::from_millis(150));
@@ -312,7 +331,7 @@ fn frame_inner(
         }
         Some(Entry::Decoding) => Frame::Pending,
         Some(Entry::Failed) => Frame::Unavailable,
-        None => match start_decode(ctx, &inbox, path, animate) {
+        None => match start_decode(ctx, &inbox, path, animate, max_side) {
             Start::Started => {
                 animations
                     .entries
@@ -388,7 +407,13 @@ enum Start {
 
 /// Decodes `path` on a thread, every frame when `all` and otherwise only the
 /// poster, and delivers the result to `inbox`.
-fn start_decode(ctx: &egui::Context, inbox: &Inbox, path: &Path, all: bool) -> Start {
+fn start_decode(
+    ctx: &egui::Context,
+    inbox: &Inbox,
+    path: &Path,
+    all: bool,
+    max_side: u32,
+) -> Start {
     if DECODING.load(std::sync::atomic::Ordering::Acquire) >= MAX_DECODERS {
         return Start::Busy;
     }
@@ -403,9 +428,17 @@ fn start_decode(ctx: &egui::Context, inbox: &Inbox, path: &Path, all: bool) -> S
         .spawn(move || {
             let _slot = slot;
             // Convert decoder panics to failed results.
-            let decoded =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&file, limit)))
-                    .unwrap_or(None);
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if max_side == MAX_WIDTH {
+                    decode(&file, limit)
+                } else if file.extension().is_some_and(|extension| extension == "was") {
+                    crate::lottie::decode_at(&file, limit, max_side as f32)
+                        .map(|frames| Decoded { frames })
+                } else {
+                    decode_webp(&file, limit, max_side)
+                }
+            }))
+            .unwrap_or(None);
             inbox
                 .0
                 .lock()
@@ -525,7 +558,7 @@ fn decode_still(path: &Path) -> Option<Decoded> {
 fn decode_image(path: &Path, extension: &str, limit: usize) -> Option<Decoded> {
     use image::AnimationDecoder;
     if extension != "gif" {
-        return decode_webp(path, limit);
+        return decode_webp(path, limit, MAX_WIDTH);
     }
     let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file);
@@ -545,7 +578,7 @@ fn decode_image(path: &Path, extension: &str, limit: usize) -> Option<Decoded> {
 
 /// Decodes animated WebP with libwebp. It returns complete canvas frames,
 /// unlike the `image` decoder, which did not apply frame disposal correctly.
-fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
+fn decode_webp(path: &Path, limit: usize, max_side: u32) -> Option<Decoded> {
     let bytes = image_source(path)?;
     let announced = webp_moves(&bytes);
     // libwebp allocates its canvas in Decoder::new, so inspect with the
@@ -560,13 +593,14 @@ fn decode_webp(path: &Path, limit: usize) -> Option<Decoded> {
         let image = image::RgbaImage::from_raw(width, height, frame.data().to_vec())?;
         let delay = (i64::from(frame.timestamp()) - previous).max(20) as u64;
         previous = i64::from(frame.timestamp());
-        let image = if limit == 1 && (width > MAX_WIDTH || height > MAX_WIDTH) {
-            image::DynamicImage::ImageRgba8(image)
-                .thumbnail(MAX_WIDTH, MAX_WIDTH)
-                .to_rgba8()
-        } else {
-            image
-        };
+        let image =
+            if (limit == 1 || max_side < MAX_WIDTH) && (width > max_side || height > max_side) {
+                image::DynamicImage::ImageRgba8(image)
+                    .thumbnail(max_side, max_side)
+                    .to_rgba8()
+            } else {
+                image
+            };
         decoded.push((to_color_image(&image), Duration::from_millis(delay)));
     }
     // A single frame is a still for the static-image path, unless the file
@@ -622,17 +656,28 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
             .tracks()
             .values()
             .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))?;
+        let timescale = u64::from(track.timescale().max(1));
+        let mut edits = media_edits(track);
+        let (shift, duration) = edits.next().unwrap_or_default();
+        let movie_timescale = mp4.timescale();
+        // A single playback edit defines the visible end in movie ticks.
+        // The media header can include extra decode time for reordered frames.
+        let end = match duration {
+            Some(duration) if movie_timescale != 0 && edits.next().is_none() => {
+                u128::from(duration) * u128::from(timescale) / u128::from(movie_timescale)
+            }
+            _ => u128::from(track.trak.mdia.mdhd.duration),
+        };
         (
             track.track_id(),
-            u64::from(track.timescale().max(1)),
-            edit_shift(track) as i64,
-            track.duration(),
+            timescale,
+            i64::try_from(shift).ok()?,
+            i64::try_from(end).ok()?,
             track.sequence_parameter_set().ok()?.to_vec(),
             track.picture_parameter_set().ok()?.to_vec(),
             track.sample_count(),
         )
     };
-    let end = (end.as_nanos() * u128::from(timescale) / 1_000_000_000) as i64;
     // Flushing after every packet, the default, breaks streams with
     // B-frames: the decoder then gives up at the first one. Reordered frames
     // come out on their own and the rest with `flush_remaining`.
@@ -840,20 +885,27 @@ fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage> {
 
 /// Media time an MP4's edit list starts showing from, in track time units.
 pub(crate) fn edit_shift(track: &mp4::Mp4Track) -> u64 {
+    media_edits(track).next().map_or(0, |(shift, _)| shift)
+}
+
+/// The media start and, at normal speed, the segment duration in movie units.
+fn media_edits(track: &mp4::Mp4Track) -> impl Iterator<Item = (u64, Option<u64>)> + '_ {
     track
         .trak
         .edts
         .as_ref()
         .and_then(|edts| edts.elst.as_ref())
-        .and_then(|elst| {
-            // An empty edit, a delay before the track starts, has a
-            // media time of -1.
-            elst.entries
-                .iter()
-                .map(|entry| entry.media_time)
-                .find(|&time| time != u64::from(u32::MAX) && time != u64::MAX)
+        .into_iter()
+        .flat_map(|elst| &elst.entries)
+        // An empty edit, a delay before playback, has a media time of -1.
+        .filter(|entry| entry.media_time != u64::from(u32::MAX) && entry.media_time != u64::MAX)
+        .map(|entry| {
+            let duration = (entry.media_rate == 1
+                && entry.media_rate_fraction == 0
+                && entry.segment_duration > 0)
+                .then_some(entry.segment_duration);
+            (entry.media_time, duration)
         })
-        .unwrap_or(0)
 }
 
 pub(crate) fn push_annex_b(out: &mut Vec<u8>, nal: &[u8]) {
@@ -1102,7 +1154,7 @@ mod tests {
             );
         }
         assert!(decode_still(&png).is_none());
-        assert!(decode_webp(&webp, 1).is_none());
+        assert!(decode_webp(&webp, 1, MAX_WIDTH).is_none());
         let oversized_file = dir.path().join("too-many-bytes.png");
         std::fs::File::create(&oversized_file)
             .unwrap()

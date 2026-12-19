@@ -3,7 +3,9 @@
 use egui::{Align, Frame, Key, Layout, Margin, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::app::App;
-use crate::model::{Action, Chat, ChatActivity, ChatFilter, Contact, Dialog, Message, Page};
+use crate::model::{
+    Action, Chat, ChatActivity, ChatFilter, Contact, Dialog, Message, Page, SpaceKind,
+};
 use crate::theme::{self, Icon, Palette};
 
 use super::conversation;
@@ -50,6 +52,10 @@ pub fn full_show(app: &mut App, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
         .frame(Frame::new().fill(palette.panel).inner_margin(Margin::ZERO))
         .show(ui, |ui| {
+            if app.new_chat_in_sidebar() {
+                contents(app, ui);
+                return;
+            }
             egui::Panel::top("narrow-chat-header")
                 .show_separator_line(false)
                 .frame(Frame::NONE)
@@ -57,6 +63,21 @@ pub fn full_show(app: &mut App, ui: &mut egui::Ui) {
             super::banner(app, ui);
             body(app, ui);
         });
+}
+
+fn contents(app: &mut App, ui: &mut egui::Ui) {
+    if app.new_chat_in_sidebar() {
+        Frame::new()
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                let room = super::caption_room(ui.ctx(), ui.max_rect(), ui.available_width());
+                ui.add_space(room.top + ui.spacing().item_spacing.y);
+                super::dialogs::new_chat(app, ui);
+            });
+    } else {
+        header(app, ui);
+        body(app, ui);
+    }
 }
 
 /// What the list pane holds under its header: the chats, or on the Calls
@@ -80,6 +101,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
 fn search_keyboard(app: &mut App, ui: &egui::Ui) {
     let field = egui::Id::unique("chat-search");
     if !ui.is_enabled()
+        || app.page == Page::Communities
         || app.search.trim().is_empty()
         || app.locked_folder_open()
         || app.secret_code_matched()
@@ -293,6 +315,7 @@ fn tab_title(app: &App, page: &Page) -> std::borrow::Cow<'static, str> {
         Page::Calls => crate::i18n::gettext(app.locale, "Calls"),
         Page::Updates => crate::i18n::gettext(app.locale, "Updates"),
         Page::Communities => crate::i18n::gettext(app.locale, "Communities"),
+        _ if app.channels_view() => crate::i18n::gettext(app.locale, "Channels"),
         _ => crate::i18n::gettext(app.locale, "Chats"),
     }
 }
@@ -327,6 +350,9 @@ fn new_call_header(app: &mut App, ui: &mut egui::Ui, title: f32, buttons: f32) {
 /// under it. The Calls tab searches its own list by name or number, and its
 /// chips pick every call or the missed ones.
 fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
+    if app.page == Page::Communities {
+        return;
+    }
     let palette = app.palette;
     let width = ui.available_width();
     if app.page == Page::Communities {
@@ -375,13 +401,18 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let mut text = app.search.clone();
+    let hint = if app.channels_view() {
+        "Search channels"
+    } else {
+        "Search"
+    };
     let response = widgets::search_field(
         ui,
         app.locale,
         &palette,
         egui::Id::unique("chat-search"),
         &mut text,
-        crate::i18n::gettext(app.locale, "Search").as_ref(),
+        crate::i18n::gettext(app.locale, hint).as_ref(),
         width,
     )
     .tab_stop(Stop::Search);
@@ -393,7 +424,9 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
         app.focus_search = false;
         response.request_focus();
     }
-    filter_chips(app, ui);
+    if !app.channels_view() {
+        filter_chips(app, ui);
+    }
 }
 
 /// A button on the right of the chat list header's first row.
@@ -403,6 +436,8 @@ enum HeaderButton {
     NewCall,
     NewStatus,
     RefreshCommunities,
+    CreateSpace(SpaceKind),
+    ChatMenu,
     HideList,
 }
 
@@ -424,7 +459,7 @@ fn header_buttons(ctx: &egui::Context, calls: bool) -> Vec<HeaderButton> {
     if calls {
         return vec![HeaderButton::NewCall];
     }
-    let mut buttons = vec![HeaderButton::NewChat];
+    let mut buttons = vec![HeaderButton::NewChat, HeaderButton::ChatMenu];
     if !super::narrow(ctx) {
         buttons.push(HeaderButton::HideList);
     }
@@ -435,7 +470,10 @@ fn header_buttons(ctx: &egui::Context, calls: bool) -> Vec<HeaderButton> {
 /// new-call list or the starred messages, whose Back leads out of them.
 fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
     if app.page == Page::Communities {
-        return vec![HeaderButton::RefreshCommunities];
+        return vec![
+            HeaderButton::CreateSpace(SpaceKind::Community),
+            HeaderButton::RefreshCommunities,
+        ];
     }
     let calls = app.page == Page::Calls;
     if app.page == Page::Updates {
@@ -443,6 +481,13 @@ fn list_header_buttons(app: &App, ctx: &egui::Context) -> Vec<HeaderButton> {
     }
     if (calls && app.new_call) || (!calls && (app.show_starred || app.show_all_unread)) {
         return Vec::new();
+    }
+    if app.channels_view() {
+        let mut buttons = vec![HeaderButton::CreateSpace(SpaceKind::Channel)];
+        if !super::narrow(ctx) {
+            buttons.push(HeaderButton::HideList);
+        }
+        return buttons;
     }
     header_buttons(ctx, calls)
 }
@@ -474,9 +519,10 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 .tab_stop(Stop::NewChat)
                 .clicked()
                 {
-                    app.actions.push(Action::ShowDialog(Dialog::NewChat));
+                    app.actions.push(Action::OpenNewChatSidebar);
                 }
             }
+            HeaderButton::ChatMenu => chat_menu(app, ui),
             HeaderButton::NewCall => {
                 if theme::icon_button(
                     ui,
@@ -504,7 +550,7 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 .tab_stop(Stop::NewChat)
                 .clicked()
                 {
-                    app.actions.push(Action::ComposeStatus);
+                    app.actions.push(Action::ComposeUpdateStatus);
                 }
             }
             HeaderButton::RefreshCommunities => {
@@ -521,6 +567,26 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 {
                     app.actions.push(Action::RefreshCommunities);
                 }
+            }
+            HeaderButton::CreateSpace(kind) => {
+                let label = crate::i18n::gettext(app.locale, kind.create_label());
+                let enabled = app.can_create_space(*kind);
+                ui.add_enabled_ui(enabled, |ui| {
+                    if theme::icon_button(
+                        ui,
+                        Icon::Plus,
+                        HEADER_ICON,
+                        palette.secondary,
+                        palette.text,
+                        &label,
+                    )
+                    .tab_stop(Stop::NewChat)
+                    .clicked()
+                    {
+                        app.actions
+                            .push(Action::ShowDialog(Dialog::CreateSpace(*kind)));
+                    }
+                });
             }
             HeaderButton::HideList => {
                 let tooltip = if macos {
@@ -544,6 +610,95 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
             }
         }
     }
+}
+
+fn chat_menu(app: &mut App, ui: &mut egui::Ui) {
+    use crate::i18n::gettext;
+    let palette = app.palette;
+    let label = gettext(app.locale, "Chat list menu");
+    let response = theme::icon_button(
+        ui,
+        Icon::Ellipsis,
+        HEADER_ICON,
+        palette.secondary,
+        palette.text,
+        &label,
+    )
+    .tab_stop(Stop::ChatMenu);
+    egui::Popup::menu(&response)
+        .frame(widgets::menu_frame(&palette))
+        .show(|ui| {
+            let choices = [
+                (
+                    Icon::Users,
+                    gettext(app.locale, "New group"),
+                    Action::StartNewGroup,
+                ),
+                (
+                    Icon::Star,
+                    gettext(app.locale, "Starred messages"),
+                    Action::ToggleStarred,
+                ),
+                (
+                    Icon::Check,
+                    gettext(app.locale, "Select chats"),
+                    Action::ToggleChatSelection,
+                ),
+                (Icon::Lock, gettext(app.locale, "App lock"), Action::LockApp),
+                (
+                    Icon::LogOut,
+                    gettext(app.locale, "Log out"),
+                    Action::ShowDialog(Dialog::ConfirmUnlink),
+                ),
+            ];
+            let new_list = gettext(app.locale, "New list");
+            let show_new_list = app.whatsapp_lists.is_empty() && app.is_connected();
+            let width = ui.fonts_mut(|fonts| {
+                choices
+                    .iter()
+                    .map(|(_, label, _)| label.as_ref())
+                    .chain(show_new_list.then_some(new_list.as_ref()))
+                    .map(|label| {
+                        fonts
+                            .layout_no_wrap(label.to_owned(), theme::regular(13.5), palette.text)
+                            .size()
+                            .x
+                    })
+                    .fold(0.0, f32::max)
+            });
+            ui.set_width((width + 46.0).clamp(156.0, 300.0));
+            for (icon, label, action) in choices {
+                if icon == Icon::Lock {
+                    ui.separator();
+                }
+                if widgets::menu_item(ui, &palette, Some(icon), &label) {
+                    match action {
+                        Action::StartNewGroup => app.actions.push(Action::OpenNewChatSidebar),
+                        Action::LockApp if app.settings.app_lock_hash.is_none() => {
+                            app.actions.push(Action::Open(Page::Settings));
+                            app.actions.push(Action::SearchSettings(
+                                gettext(app.locale, "App lock").into_owned(),
+                            ));
+                            app.actions
+                                .push(Action::AppLockForm(Some(crate::app_lock::FormMode::Set)));
+                            ui.close();
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    app.actions.push(action);
+                    ui.close();
+                }
+            }
+            if show_new_list {
+                ui.separator();
+                if widgets::menu_item(ui, &palette, Some(Icon::Plus), &new_list) {
+                    app.actions
+                        .push(Action::ShowDialog(Dialog::NewWhatsAppList));
+                    ui.close();
+                }
+            }
+        });
 }
 
 /// How wide `buttons` are drawn, with the spacing between them.
@@ -741,6 +896,11 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
     ui.add_space(8.0);
+    if !app.whatsapp_lists.is_empty() {
+        whatsapp_filter_chips(app, ui);
+        labels::chip_row(app, ui, &palette);
+        return;
+    }
     let output = widgets::chip_scroll_row(ui, "chat-filters", |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
@@ -822,6 +982,128 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     labels::chip_row(app, ui, &palette);
+}
+
+fn whatsapp_filter_chips(app: &mut App, ui: &mut egui::Ui) {
+    use crate::i18n::gettext;
+    use crate::model::WhatsAppListRule;
+    let palette = app.palette;
+    let locale = app.locale;
+    let lists = app.whatsapp_lists.clone();
+    ui.horizontal(|ui| {
+        let all =
+            app.chat_filter == ChatFilter::All && app.label_filter.is_none() && !app.show_archived;
+        let chip =
+            widgets::filter_chip(ui, &palette, ChatFilter::All.label(locale).as_ref(), 0, all)
+                .tab_stop(Stop::All);
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(filter_chip_id(ChatFilter::All), chip.rect));
+        if chip.clicked() {
+            app.actions.push(Action::SetChatFilter(ChatFilter::All));
+        }
+        let mut more = Vec::new();
+        for (index, list) in lists.iter().enumerate() {
+            let fallback = match list.rule {
+                WhatsAppListRule::Filter(filter) => filter.label(locale),
+                WhatsAppListRule::Communities => gettext(locale, "Communities"),
+                WhatsAppListRule::Members => gettext(locale, "WhatsApp list"),
+            };
+            let name = if list.name.is_empty() {
+                fallback.as_ref()
+            } else {
+                &list.name
+            };
+            let (selected, count, action) = match list.rule {
+                WhatsAppListRule::Filter(filter) => (
+                    app.label_filter.is_none() && app.chat_filter == filter,
+                    app.unread_chats(filter),
+                    Action::SetChatFilter(filter),
+                ),
+                _ => (
+                    app.label_filter.as_deref() == Some(&list.id),
+                    app.label_unread(&list.id),
+                    Action::SelectLabel(Some(list.id.clone())),
+                ),
+            };
+            let measured = ui
+                .painter()
+                .layout_no_wrap(name.to_owned(), theme::medium(12.0), palette.text)
+                .size()
+                .x;
+            if more.is_empty() && measured + 84.0 <= ui.available_width() {
+                let chip = widgets::filter_chip(ui, &palette, name, count, selected)
+                    .tab_stop(Stop::WhatsAppList(index));
+                if let WhatsAppListRule::Filter(filter) = list.rule {
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(filter_chip_id(filter), chip.rect));
+                }
+                if chip.clicked() {
+                    app.actions.push(action);
+                }
+            } else {
+                more.push((name.to_owned(), selected, action));
+            }
+        }
+        for filter in [
+            ChatFilter::Unread,
+            ChatFilter::Groups,
+            ChatFilter::Favorites,
+            ChatFilter::Private,
+        ] {
+            if !lists
+                .iter()
+                .any(|list| list.rule == WhatsAppListRule::Filter(filter))
+            {
+                more.push((
+                    filter.label(locale).into_owned(),
+                    app.label_filter.is_none() && app.chat_filter == filter,
+                    Action::SetChatFilter(filter),
+                ));
+            }
+        }
+        let has_selected = more.iter().any(|(_, selected, _)| *selected);
+        let title = gettext(locale, "More chat filters");
+        let response = theme::icon_button(
+            ui,
+            Icon::ChevronDown,
+            16.0,
+            if has_selected {
+                palette.accent
+            } else {
+                palette.secondary
+            },
+            palette.text,
+            &title,
+        )
+        .tab_stop(Stop::MoreFilters);
+        let new_list = gettext(locale, "New list");
+        let labels: Vec<_> = more
+            .iter()
+            .map(|(label, _, _)| label.as_str())
+            .chain([new_list.as_ref()])
+            .collect();
+        let width = widgets::menu_width(ui, &labels, true).clamp(140.0, 240.0);
+        egui::Popup::menu(&response)
+            .id(egui::Id::unique("whatsapp-list-overflow"))
+            .width(width)
+            .frame(widgets::menu_frame(&palette))
+            .show(|ui| {
+                for (label, selected, action) in more {
+                    if widgets::menu_item(ui, &palette, selected.then_some(Icon::Check), &label) {
+                        app.actions.push(action);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.add_enabled_ui(app.is_connected(), |ui| {
+                    if widgets::menu_item(ui, &palette, Some(Icon::Plus), &new_list) {
+                        app.actions
+                            .push(Action::ShowDialog(Dialog::NewWhatsAppList));
+                        ui.close();
+                    }
+                });
+            });
+    });
 }
 
 /// Stable id for a starred row, so its menu can be addressed by the demo,
@@ -1041,7 +1323,7 @@ const ACCOUNT_BADGE: f32 = 20.0;
 /// One starred message: where it is, when it was sent, and the message's own
 /// words inside a bubble drawn from its side and fill. Clicking opens its chat
 /// at the message; right-clicking the bubble opens the chat's own menu.
-fn starred_row(
+pub(super) fn starred_row(
     app: &App,
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -1216,6 +1498,38 @@ fn starred_row(
 }
 
 fn list(app: &mut App, ui: &mut egui::Ui) {
+    if let Some(chats) = app.selected_chats.as_ref() {
+        use crate::i18n::gettext;
+        let mut chats: Vec<_> = chats.iter().cloned().collect();
+        chats.sort_unstable();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                gettext(app.locale, "Selected chats: {count}")
+                    .replace("{count}", &chats.len().to_string()),
+            );
+            for (label, archive) in [
+                (gettext(app.locale, "Mark as read"), false),
+                (gettext(app.locale, "Archive"), true),
+            ] {
+                if ui
+                    .add_enabled(!chats.is_empty(), egui::Button::new(label.as_ref()))
+                    .clicked()
+                {
+                    app.actions.extend(chats.iter().cloned().map(|chat| {
+                        if archive {
+                            Action::SetArchived(chat, true)
+                        } else {
+                            Action::MarkRead(chat)
+                        }
+                    }));
+                    app.actions.push(Action::ToggleChatSelection);
+                }
+            }
+            if ui.button(gettext(app.locale, "Cancel").as_ref()).clicked() {
+                app.actions.push(Action::ToggleChatSelection);
+            }
+        });
+    }
     let palette = app.palette;
     // Taken here so a send seen while the list is hidden cannot move it later.
     let to_top = std::mem::take(&mut app.scroll_chats_to_top);
@@ -1246,6 +1560,17 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     let order = app.visible_chat_indices();
     if order.is_empty() {
         let locale = app.locale;
+        if app.channels_view() {
+            widgets::empty_state(
+                ui,
+                &palette,
+                Icon::Channels,
+                crate::i18n::gettext(app.locale, "No channels yet").as_ref(),
+                crate::i18n::gettext(app.locale, "Channels you follow on your phone appear here.")
+                    .as_ref(),
+            );
+            return;
+        }
         let (title, body) = if app.show_archived {
             (
                 crate::i18n::gettext(locale, "Nothing archived"),
@@ -1352,7 +1677,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx().data_mut(|data| {
                 data.insert_temp(chat_row_id(&chat.id).with("widget"), response.id);
             });
-            if response.clicked() && !app.show_archived {
+            if response.clicked() && !app.show_archived && app.selected_chats.is_none() {
                 app.actions.push(Action::KeepUnread(chat.id.clone()));
             }
         }
@@ -1512,10 +1837,21 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
     let chats: Vec<Chat> = app.visible_chats().into_iter().cloned().collect();
-    let hits: Vec<Message> = app.search_hits.clone();
-    let contacts: Vec<Contact> = app.matching_contacts().into_iter().cloned().collect();
+    let channels = app.channels_view();
+    let hits: Vec<Message> = app
+        .search_hits
+        .iter()
+        .filter(|hit| !channels || app.chat(&hit.chat).is_some_and(Chat::is_channel))
+        .cloned()
+        .collect();
+    let contacts: Vec<Contact> = if channels {
+        Vec::new()
+    } else {
+        app.matching_contacts().into_iter().cloned().collect()
+    };
     let needle = crate::util::search_key(app.search.trim());
-    let offer_self = !needle.is_empty()
+    let offer_self = !channels
+        && !needle.is_empty()
         && app.offers_self(&needle)
         && !chats
             .iter()
@@ -1536,7 +1872,11 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if !chats.is_empty() {
-                section(ui, &palette, &crate::i18n::gettext(locale, "Chats"));
+                section(
+                    ui,
+                    &palette,
+                    &crate::i18n::gettext(locale, if channels { "Channels" } else { "Chats" }),
+                );
                 for chat in &chats {
                     let reveal = ui.is_enabled()
                         && app.scroll_chat_into_view.as_deref() == Some(chat.id.as_str());
@@ -1852,18 +2192,22 @@ fn person_row(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
+pub(super) fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     let palette = app.palette;
     let locale = app.locale;
     let title = app.chat_title(chat);
     // While searching, the result reached with the arrows is the selection;
     // before any arrow press it stays the open chat, as a click leaves it.
-    let selected = app
-        .search_selected
-        .as_ref()
-        .filter(|_| !app.search.trim().is_empty())
-        .or(app.open_chat.as_ref())
-        .is_some_and(|selected| *selected == chat.id);
+    let selected = app.selected_chats.as_ref().map_or_else(
+        || {
+            app.search_selected
+                .as_ref()
+                .filter(|_| !app.search.trim().is_empty())
+                .or(app.open_chat.as_ref())
+                .is_some_and(|selected| *selected == chat.id)
+        },
+        |chats| chats.contains(&chat.id),
+    );
     let now = crate::util::now();
     let muted = chat.muted(now);
     let (rect, response) = ui.allocate_exact_size(
@@ -1881,9 +2225,17 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             unread_announcement(locale, &title, chat),
         )
     });
+    let mut clicked_status = None;
     if ui.is_rect_visible(rect) {
+        let receiving_drop = super::accepts_file_drop(app, ui, chat, response.interact_rect);
+        let avatar_rect = Rect::from_center_size(
+            pos2(rect.left() + row_layout::AVATAR_CENTER, rect.center().y),
+            Vec2::splat(row_layout::AVATAR),
+        );
         let picture = app.avatar(&chat.id);
-        let community = super::communities::chat_badge(app, chat);
+        let community = super::communities::chat_parent(app, chat)
+            .map(|parent| (parent.name.clone(), parent.id.clone()));
+        let community_picture = community.as_ref().and_then(|(_, id)| app.avatar(id));
         let RowLine {
             left,
             line_y,
@@ -1896,7 +2248,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             rect,
             &RowHead {
                 selected,
-                hovered: response.hovered(),
+                hovered: response.hovered() || receiving_drop,
                 title: &title,
                 id: &chat.id,
                 picture: picture.as_deref(),
@@ -1909,11 +2261,42 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 mention: chat.unread > 0 && chat.unread_mention.is_some(),
                 community: community
                     .as_ref()
-                    .map(|(name, color)| (name.as_str(), *color)),
+                    .map(|(name, id)| (name.as_str(), id.as_str(), community_picture.as_deref())),
                 muted,
                 pinned: chat.pinned,
             },
         );
+        if app.page == Page::Chats
+            && app.selected_chats.is_none()
+            && !chat.locked
+            && chat.kind == crate::model::ChatKind::Direct
+        {
+            let posts = super::status::contact_posts(&app.statuses, &chat.id, now);
+            if let Some(start) = posts.iter().find(|post| !post.seen) {
+                super::status::paint_ring(ui, avatar_rect, &palette, &posts);
+                let expires = posts[0].timestamp + crate::model::STATUS_LIFETIME;
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(
+                        expires
+                            .saturating_sub(now)
+                            .clamp(1, crate::model::STATUS_LIFETIME) as u64,
+                    ));
+                let label = crate::i18n::gettext(locale, "View status from {name}")
+                    .replace("{name}", &title);
+                let avatar = ui.interact(
+                    avatar_rect.expand(4.0),
+                    response.id.with("status"),
+                    Sense::click(),
+                );
+                theme::reveal_focus(&avatar);
+                avatar.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label)
+                });
+                if avatar.on_hover_text(label).clicked() {
+                    clicked_status = Some(start.key.clone());
+                }
+            }
+        }
         let mut x = left;
         let typing = app.typing_in(&chat.id);
         let preview = if !typing.is_empty() {
@@ -1951,6 +2334,9 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             let width = label.size().x;
             label.paint(ui, pos2(x, line_y), palette.accent);
             x += width;
+            if let Some(kind) = app.draft_attachment(&chat.id) {
+                x += paint_attachment_icon(ui, kind, pos2(x, line_y), preview_color);
+            }
             widgets::line(
                 ui,
                 &draft,
@@ -1961,7 +2347,32 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             )
         } else if let Some(last) = &chat.last {
             let mut prefix = String::new();
-            if last.from_me {
+            let revoked = last.revoked();
+            if revoked {
+                theme::paint_icon(
+                    ui,
+                    Icon::Ban,
+                    Rect::from_min_size(pos2(x, line_y + 1.0), Vec2::splat(14.0)),
+                    14.0,
+                    preview_color,
+                );
+                x += 18.0;
+            } else if let Some(status) = last.call {
+                let icon = super::calls::direction_icon(last.from_me, status);
+                let tint = if status.is_bad() {
+                    palette.danger
+                } else {
+                    palette.secondary
+                };
+                theme::paint_icon(
+                    ui,
+                    icon,
+                    Rect::from_center_size(pos2(x + 7.0, line_y + 8.0), Vec2::splat(14.0)),
+                    14.0,
+                    tint,
+                );
+                x += 19.0;
+            } else if last.from_me {
                 let tick_rect =
                     Rect::from_center_size(pos2(x + 8.0, line_y + 8.0), Vec2::splat(16.0));
                 widgets::ticks(
@@ -1992,22 +2403,31 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 sender.paint(ui, pos2(x, line_y), preview_color);
                 x += width;
             }
-            // The row runs the message's lines together, as WhatsApp and
-            // Telegram do, so a short first line reads on to an ellipsis
-            // instead of looking like the whole message.
-            let text =
-                crate::markup::plain(&app.resolve_mention_tokens(&last.full_in(app.locale)), &[]);
+            let summary = if revoked && last.from_me {
+                crate::i18n::gettext(locale, "You deleted this message")
+            } else if let Some(attachment) = &last.attachment {
+                x += paint_attachment_icon(ui, attachment.kind, pos2(x, line_y), preview_color);
+                attachment.label_in(app.locale)
+            } else {
+                last.full_in(app.locale)
+            };
             let words = widgets::line(
                 ui,
-                &text.split_whitespace().collect::<Vec<_>>().join(" "),
+                &crate::markup::plain(&app.resolve_mention_tokens(&summary), &[])
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
                 theme::regular(13.0),
                 preview_color,
                 (badge_right - x).max(0.0),
                 1,
             );
-            // Offer the whole message when the row cut it short or ran its
-            // lines together.
-            if words.galley.elided || last.full.trim_end() != last.summary {
+            // The row shows one line: offer the whole message when that line
+            // was cut short or the message has more lines than it.
+            if last.attachment.is_some()
+                || words.galley.elided
+                || last.full.trim_end() != last.summary
+            {
                 let area = Rect::from_min_max(
                     pos2(left, line_y - 4.0),
                     pos2(badge_right, line_y + words.size().y.max(16.0) + 4.0),
@@ -2024,7 +2444,25 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     if let Some((area, prefix, full)) = full_preview {
         full_preview_tooltip(app, ui, &chat.id, area, &prefix, &full);
     }
-    if response.clicked() {
+    if app.selected_chats.is_some() {
+        if selected {
+            let badge = Rect::from_center_size(
+                pos2(rect.left() + 54.0, rect.bottom() - 17.0),
+                vec2(19.0, 19.0),
+            );
+            ui.painter()
+                .circle_filled(badge.center(), 10.0, palette.accent);
+            theme::paint_icon(ui, Icon::Check, badge, 13.0, palette.panel);
+        }
+        if response.clicked() {
+            app.actions
+                .push(Action::ToggleSelectedChat(chat.id.clone()));
+        }
+        return response;
+    }
+    if let Some(key) = clicked_status {
+        app.actions.push(Action::OpenChatStatus(key));
+    } else if response.clicked() {
         app.actions.push(Action::OpenChat(chat.id.clone()));
     }
     // fastframe's menu measures its rows in the reader's language, so it is
@@ -2061,9 +2499,8 @@ struct RowHead<'a> {
     count: u32,
     marked_unread: bool,
     mention: bool,
-    /// A community chat's badge at the name line's end: the community's
-    /// name, or Announcements, and its colour.
-    community: Option<(&'a str, egui::Color32)>,
+    /// The parent name, id and avatar of a community subgroup.
+    community: Option<(&'a str, &'a str, Option<&'a std::path::Path>)>,
     muted: bool,
     pinned: bool,
 }
@@ -2090,7 +2527,22 @@ fn paint_row_head(
         widgets::row_highlight(ui, palette, rect, palette.surface_hover);
     }
     let avatar_rect = row_avatar(rect);
-    widgets::paint_avatar(ui, palette, avatar_rect, head.title, head.id, head.picture);
+    if let Some((name, id, picture)) = head.community {
+        let parent = Rect::from_min_size(avatar_rect.min, Vec2::splat(32.0));
+        let group = Rect::from_min_size(avatar_rect.min + vec2(15.0, 15.0), Vec2::splat(32.0));
+        widgets::paint_avatar(ui, palette, parent, name, id, picture);
+        let ring = if head.selected {
+            palette.surface_active
+        } else if head.hovered {
+            palette.surface_hover
+        } else {
+            palette.panel
+        };
+        ui.painter().circle_filled(group.center(), 18.0, ring);
+        widgets::paint_avatar(ui, palette, group, head.title, head.id, head.picture);
+    } else {
+        widgets::paint_avatar(ui, palette, avatar_rect, head.title, head.id, head.picture);
+    }
     if head.disappearing {
         widgets::paint_disappearing_badge(ui, palette, avatar_rect);
     }
@@ -2112,9 +2564,22 @@ fn paint_row_head(
     let stamp_galley =
         ui.painter()
             .layout_no_wrap(stamp, theme::regular(row_layout::STAMP_SIZE), stamp_color);
-    let name_top = rect.top() + row_layout::NAME_TOP;
+    let community_top = rect.top() + 7.0;
+    let name_top = rect.top()
+        + if head.community.is_some() {
+            25.0
+        } else {
+            row_layout::NAME_TOP
+        };
     ui.painter().galley(
-        pos2(right - stamp_galley.size().x, name_top + 1.0),
+        pos2(
+            right - stamp_galley.size().x,
+            if head.community.is_some() {
+                community_top
+            } else {
+                name_top + 1.0
+            },
+        ),
         stamp_galley.clone(),
         stamp_color,
     );
@@ -2123,36 +2588,35 @@ fn paint_row_head(
     } else {
         theme::medium(row_layout::NAME_SIZE)
     };
-    let mut name_right = right - stamp_galley.size().x - 8.0;
-    // A community's chat says which community, or Announcements, on a small
-    // badge at the name line's end, so the row keeps its height.
-    if let Some((badge, color)) = head.community {
-        let line_height = ui
-            .painter()
-            .layout_no_wrap("A".to_owned(), name_font.clone(), palette.text)
-            .size()
-            .y;
-        // At most half the room, so the chat's own name stays readable.
-        let width = super::communities::paint_card_badge(
+    let stamp_left = right - stamp_galley.size().x - 8.0;
+    if let Some((community, _, _)) = head.community {
+        let label = widgets::line(
             ui,
-            palette,
-            badge,
-            color,
-            (name_right - left) * 0.5,
-            name_right,
-            name_top + line_height / 2.0,
+            community,
+            theme::regular(11.5),
+            palette.secondary,
+            (stamp_left - left).max(0.0),
+            1,
         );
-        if width > 0.0 {
-            name_right -= width + 6.0;
-        }
+        label.paint(ui, pos2(left, community_top), palette.secondary);
     }
+    let name_right = if head.community.is_some() {
+        right
+    } else {
+        stamp_left
+    };
     let name_width = (name_right - left).max(0.0);
     let name = widgets::line(ui, head.title, name_font, palette.text, name_width, 1);
     name.paint(ui, pos2(left, name_top), palette.text);
 
     // Leave room for badges beside the latest-message preview.
     let mut badge_right = right;
-    let line_y = rect.top() + row_layout::LINE_TOP;
+    let line_y = rect.top()
+        + if head.community.is_some() {
+            46.0
+        } else {
+            row_layout::LINE_TOP
+        };
     if unread {
         let width = widgets::unread_indicator(
             ui,
@@ -2237,6 +2701,33 @@ const FULL_PREVIEW_CHARS: usize = 2_000;
 /// Where a chat row's latest-message preview sits, for hover tests.
 pub fn preview_id(chat: &str) -> egui::Id {
     egui::Id::unique(("chat-preview", chat))
+}
+
+fn paint_attachment_icon(
+    ui: &egui::Ui,
+    kind: crate::model::AttachmentPreviewKind,
+    at: egui::Pos2,
+    color: egui::Color32,
+) -> f32 {
+    use crate::model::AttachmentPreviewKind as Kind;
+    let icon = match kind {
+        Kind::Photo => Icon::Image,
+        Kind::Video => Icon::Video,
+        Kind::Gif => Icon::Gif,
+        Kind::Voice => Icon::Mic,
+        Kind::Audio => Icon::Music,
+        Kind::Sticker => Icon::Sticker,
+        Kind::Document => Icon::FileText,
+        Kind::Contact => Icon::Contact,
+    };
+    theme::paint_icon(
+        ui,
+        icon,
+        Rect::from_min_size(at + vec2(0.0, 1.0), Vec2::splat(14.0)),
+        14.0,
+        color,
+    );
+    19.0
 }
 
 /// Shows the whole last message while the pointer rests on a chat row's
@@ -2508,7 +2999,7 @@ fn compact_row(app: &mut App, ui: &mut egui::Ui, chat: &Chat, reveal: bool) -> e
         )
     });
     if ui.is_rect_visible(rect) {
-        if response.hovered() {
+        if super::accepts_file_drop(app, ui, chat, response.interact_rect) || response.hovered() {
             ui.painter().rect_filled(
                 Rect::from_center_size(rect.center(), Vec2::splat(COMPACT_CELL - 4.0)),
                 egui::CornerRadius::same(theme::RADIUS),
@@ -2742,7 +3233,7 @@ fn unread_announcement(locale: crate::i18n::Locale, title: &str, chat: &Chat) ->
 }
 
 /// A chat's own notification sound, overriding Settings for this chat.
-fn sound_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
+pub(super) fn sound_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
     use crate::settings::NotificationSound;
     let locale = app.locale;
     let current = chat.notification_sound.clone();
@@ -2787,7 +3278,7 @@ fn sound_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
 }
 
 /// Mute, with WhatsApp's choices of how long, in a submenu of its own.
-fn mute_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat, now: i64) {
+pub(super) fn mute_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat, now: i64) {
     let locale = app.locale;
     let options = [
         (
@@ -2905,7 +3396,7 @@ mod tests {
     /// list beside a chat. Calls, Starred and Settings are in the rail.
     #[test]
     fn header_buttons_follow_the_width() {
-        use HeaderButton::{HideList, NewChat};
+        use HeaderButton::{ChatMenu, HideList, NewChat};
         let buttons = |width: f32| {
             let ctx = egui::Context::default();
             let mut buttons = Vec::new();
@@ -2922,8 +3413,8 @@ mod tests {
             output.textures_delta.clear();
             buttons
         };
-        assert_eq!(buttons(1000.0), [NewChat, HideList]);
-        assert_eq!(buttons(400.0), [NewChat]);
+        assert_eq!(buttons(1000.0), [NewChat, ChatMenu, HideList]);
+        assert_eq!(buttons(400.0), [NewChat, ChatMenu]);
     }
 
     /// The Calls tab's header carries New call, as WhatsApp's Calls pane
@@ -2948,6 +3439,33 @@ mod tests {
 
     use crate::paths::AppDirs;
     use crate::settings::Settings;
+
+    #[test]
+    fn chat_list_header_menu_fits_its_labels_in_a_wide_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(directory.path()), Settings::default());
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let mut frame = || {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 900.0))),
+                    ..Default::default()
+                },
+                |ui| chat_menu(&mut app, ui),
+            );
+            output.textures_delta.clear();
+        };
+        frame();
+        let button = crate::ui::focus::control(&ctx, Stop::ChatMenu).unwrap();
+        let popup = button.with("popup");
+        egui::Popup::open_id(&ctx, popup);
+        for _ in 0..3 {
+            frame();
+        }
+        let rect = ctx.read_response(popup).unwrap().rect;
+        assert!((156.0..=320.0).contains(&rect.width()), "{rect:?}");
+    }
 
     #[test]
     fn chat_context_menu_stays_compact_in_wide_windows() {

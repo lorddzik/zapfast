@@ -317,6 +317,19 @@ pub fn copy_stamp(unix_seconds: i64) -> String {
         .unwrap_or_default()
 }
 
+/// The full local date and time of a chat event.
+pub fn event_time(locale: Locale, unix_seconds: i64) -> String {
+    zoned(unix_seconds)
+        .map(|when| {
+            format!(
+                "{} · {}",
+                long_date(locale, when.date()),
+                hour_minute(&when)
+            )
+        })
+        .unwrap_or_default()
+}
+
 /// Chat-row timestamp: time today, weekday this week, or date.
 pub fn chat_stamp(locale: Locale, unix_seconds: i64) -> String {
     let Some(when) = zoned(unix_seconds) else {
@@ -1393,6 +1406,7 @@ mod tests {
         assert_eq!(phone("41441234567"), "+41 44 123 45 67");
         assert_eq!(phone("41800123456"), "+41 800 123 456");
         assert_eq!(phone("+41 79 123 45 67"), "+41 79 123 45 67");
+        assert_eq!(phone("6281100000042"), "+62 811-0000-0042");
         assert_eq!(phone("33612345678"), "+33 6 12 34 56 78");
         assert_eq!(phone("33142685300"), "+33 1 42 68 53 00");
         assert_eq!(phone("33899123456"), "+33 899 12 34 56");

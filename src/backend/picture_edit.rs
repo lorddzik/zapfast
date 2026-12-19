@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use crate::model::{PictureCrop, PictureSource};
+use crate::model::{PictureCrop, PictureEdit, PictureMark, PictureSource, picture_mark_width};
 
 /// Quality of an opaque picture written back. The send path passes a JPEG
 /// through untouched, so this is the only lossy step for one.
@@ -57,43 +57,34 @@ pub fn inspect(bytes: &[u8]) -> Result<(u32, u32), String> {
 
 /// The picture turned by whole quarter turns clockwise, then cropped. The
 /// crop is measured in the turned picture, which is what the editor showed.
-pub fn edit(bytes: &[u8], crop: PictureCrop, turns: u8) -> Result<Edited, String> {
-    let picture = image::load_from_memory(bytes)
-        .map_err(|error| format!("This picture could not be read: {error}"))?
-        .to_rgba8();
-    turned_and_cropped(picture, crop, turns)
+#[cfg(test)]
+fn edit(bytes: &[u8], crop: PictureCrop, turns: u8) -> Result<Edited, String> {
+    turned_and_cropped(decode(bytes)?, crop, turns, &[])
 }
 
 /// The same for a pasted picture, which has no file to read back.
-pub fn edit_pasted(
+#[cfg(test)]
+fn edit_pasted(
     rgba: &[u8],
     width: u32,
     height: u32,
     crop: PictureCrop,
     turns: u8,
 ) -> Result<Edited, String> {
-    let picture = image::RgbaImage::from_raw(width.max(1), height.max(1), rgba.to_vec())
-        .ok_or_else(|| "This picture could not be read".to_owned())?;
-    turned_and_cropped(picture, crop, turns)
+    turned_and_cropped(pasted(rgba, width, height)?, crop, turns, &[])
 }
 
 /// Turns and crops a staged picture, writes the result in `dir` beside the
 /// other media, and answers with the file it wrote. The name comes from the
 /// picture's own bytes, so the same crop of the same picture is written once.
-pub fn write(
-    source: &PictureSource,
-    width: u32,
-    height: u32,
-    crop: PictureCrop,
-    turns: u8,
-    dir: &Path,
-) -> Result<PathBuf, String> {
-    let picture = match source {
+pub fn write(edit: &PictureEdit, dir: &Path) -> Result<PathBuf, String> {
+    let picture = match &edit.source {
         PictureSource::File(path) => std::fs::read(path)
             .map_err(|error| error.to_string())
-            .and_then(|bytes| edit(&bytes, crop, turns)),
-        PictureSource::Pasted(rgba) => edit_pasted(rgba, width, height, crop, turns),
+            .and_then(|bytes| decode(&bytes)),
+        PictureSource::Pasted(rgba) => pasted(rgba, edit.width, edit.height),
     }?;
+    let picture = turned_and_cropped(picture, edit.crop, edit.turns, &edit.marks)?;
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let name = super::sticker_store::content_hash(&picture.bytes);
     let path = dir.join(format!("{name}.{}", picture.extension));
@@ -101,12 +92,25 @@ pub fn write(
     Ok(path)
 }
 
+fn decode(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    image::load_from_memory(bytes)
+        .map(|picture| picture.into_rgba8())
+        .map_err(|error| format!("This picture could not be read: {error}"))
+}
+
+fn pasted(rgba: &[u8], width: u32, height: u32) -> Result<image::RgbaImage, String> {
+    image::RgbaImage::from_raw(width.max(1), height.max(1), rgba.to_vec())
+        .ok_or_else(|| "This picture could not be read".to_owned())
+}
+
 /// Turns the picture, keeps the region, and writes it out.
 fn turned_and_cropped(
-    picture: image::RgbaImage,
+    mut picture: image::RgbaImage,
     crop: PictureCrop,
     turns: u8,
+    marks: &[PictureMark],
 ) -> Result<Edited, String> {
+    draw_marks(&mut picture, marks);
     let picture = match turns % 4 {
         1 => image::imageops::rotate90(&picture),
         2 => image::imageops::rotate180(&picture),
@@ -118,6 +122,56 @@ fn turned_and_cropped(
     let kept =
         image::imageops::crop_imm(&picture, crop.x, crop.y, crop.width, crop.height).to_image();
     encode(&kept)
+}
+
+fn draw_marks(picture: &mut image::RgbaImage, marks: &[PictureMark]) {
+    let (width, height) = picture.dimensions();
+    let radius = (picture_mark_width(width as f32, height as f32) / 2.0).max(0.75);
+    for mark in marks {
+        let [r, g, b] = mark.color;
+        let pixel = image::Rgba([r, g, b, 255]);
+        let point = |point: [f32; 2]| {
+            egui::vec2(
+                point[0] * (width - 1) as f32,
+                point[1] * (height - 1) as f32,
+            )
+        };
+        if let [single] = mark.points.as_slice() {
+            paint_brush(picture, point(*single), radius, pixel);
+        }
+        for segment in mark.points.windows(2) {
+            let start = point(segment[0]);
+            let delta = point(segment[1]) - start;
+            let steps = (delta.length() / (radius * 0.4)).ceil().max(1.0) as u32;
+            for step in 0..=steps {
+                paint_brush(
+                    picture,
+                    start + delta * (step as f32 / steps as f32),
+                    radius,
+                    pixel,
+                );
+            }
+        }
+    }
+}
+
+fn paint_brush(
+    picture: &mut image::RgbaImage,
+    center: egui::Vec2,
+    radius: f32,
+    pixel: image::Rgba<u8>,
+) {
+    let left = (center.x - radius).floor().max(0.0) as u32;
+    let top = (center.y - radius).floor().max(0.0) as u32;
+    let right = ((center.x + radius).ceil() as u32).min(picture.width() - 1);
+    let bottom = ((center.y + radius).ceil() as u32).min(picture.height() - 1);
+    for y in top..=bottom {
+        for x in left..=right {
+            if (egui::vec2(x as f32, y as f32) - center).length_sq() <= radius * radius {
+                picture.put_pixel(x, y, pixel);
+            }
+        }
+    }
 }
 
 /// Writes the picture as a PNG when any of it is see-through, so the crop
@@ -290,6 +344,24 @@ mod tests {
     }
 
     #[test]
+    fn annotations_move_with_the_photo_when_it_is_turned_and_cropped() {
+        let source = image::RgbaImage::from_pixel(80, 60, image::Rgba([0, 0, 0, 0]));
+        let marks = [PictureMark {
+            points: vec![[0.2, 0.2], [0.8, 0.2]],
+            color: [255, 40, 12],
+        }];
+        let crop = PictureCrop {
+            x: 35,
+            y: 0,
+            width: 25,
+            height: 80,
+        };
+        let picture = decoded(&turned_and_cropped(source, crop, 1, &marks).unwrap());
+        assert_eq!(*picture.get_pixel(12, 40), image::Rgba([255, 40, 12, 255]));
+        assert_eq!(*picture.get_pixel(8, 40), image::Rgba([0, 0, 0, 0]));
+    }
+
+    #[test]
     fn see_through_pixels_stay_see_through() {
         use image::ImageEncoder;
         let mut source = Vec::new();
@@ -350,15 +422,12 @@ mod tests {
             width: 200,
             height: 120,
         };
-        let written = write(
-            &PictureSource::File(source.clone()),
-            800,
-            600,
+        let edit = |source| PictureEdit {
             crop,
-            0,
-            &dir,
-        )
-        .expect("writes the crop");
+            ..PictureEdit::new(1, source, 800, 600)
+        };
+        let file = edit(PictureSource::File(source));
+        let written = write(&file, &dir).expect("writes the crop");
         assert_eq!(
             written.extension().and_then(|kind| kind.to_str()),
             Some("jpg")
@@ -366,13 +435,12 @@ mod tests {
         assert_eq!(read(&written).dimensions(), (200, 120));
         // The same crop of the same picture lands on the same name, so a
         // second look at it writes nothing new.
-        let again =
-            write(&PictureSource::File(source), 800, 600, crop, 0, &dir).expect("writes it again");
+        let again = write(&file, &dir).expect("writes it again");
         assert_eq!(again, written);
         // A pasted picture goes the same way, from the pixels it was given.
         let pasted = std::sync::Arc::new([0u8, 0, 255, 255].repeat(800 * 600));
-        let pasted = write(&PictureSource::Pasted(pasted), 800, 600, crop, 0, &dir)
-            .expect("writes the pasted crop");
+        let pasted =
+            write(&edit(PictureSource::Pasted(pasted)), &dir).expect("writes the pasted crop");
         assert_eq!(read(&pasted).dimensions(), (200, 120));
     }
 
@@ -384,15 +452,8 @@ mod tests {
     fn writing_a_crop_of_a_missing_picture_says_so() {
         let root = tempfile::tempdir().expect("makes the directory");
         let dir = root.path().to_path_buf();
-        let error = write(
-            &PictureSource::File(dir.join("gone.png")),
-            4,
-            4,
-            PictureCrop::full(4, 4),
-            0,
-            &dir,
-        )
-        .expect_err("refuses");
+        let edit = PictureEdit::new(1, PictureSource::File(dir.join("gone.png")), 4, 4);
+        let error = write(&edit, &dir).expect_err("refuses");
         assert!(!error.is_empty());
     }
 }

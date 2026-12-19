@@ -376,12 +376,18 @@ fn script() -> Vec<Cue> {
         32.5,
         Key(egui::Key::Comma, command(), "Ctrl + , · Settings"),
     );
-    add(33.0, Move(Label("Dark")));
-    add(33.35, Click(left));
-    add(33.5, Move(Label("Light")));
-    add(33.85, Click(left));
+    add(32.65, Move(Label("Chat settings")));
+    add(33.0, Click(left));
+    add(33.2, Move(Label("Dark")));
+    add(33.55, Click(left));
+    add(33.7, Move(Label("Light")));
+    add(34.05, Click(left));
     add(
-        34.5,
+        34.65,
+        Key(egui::Key::Escape, Modifiers::NONE, "Esc · Back to settings"),
+    );
+    add(
+        35.05,
         Key(egui::Key::Escape, Modifiers::NONE, "Esc · Back to chats"),
     );
     add(
@@ -396,12 +402,18 @@ fn script() -> Vec<Cue> {
         37.5,
         Key(egui::Key::Comma, command(), "Ctrl + , · Settings"),
     );
-    add(38.0, Move(Label("Light")));
-    add(38.35, Click(left));
-    add(38.5, Move(Label("Dark")));
-    add(38.85, Click(left));
+    add(37.65, Move(Label("Chat settings")));
+    add(38.0, Click(left));
+    add(38.2, Move(Label("Light")));
+    add(38.55, Click(left));
+    add(38.7, Move(Label("Dark")));
+    add(39.05, Click(left));
     add(
-        39.2,
+        39.5,
+        Key(egui::Key::Escape, Modifiers::NONE, "Esc · Back to settings"),
+    );
+    add(
+        39.9,
         Key(egui::Key::Escape, Modifiers::NONE, "Esc · Back to chats"),
     );
     for (start, text) in [
@@ -1736,6 +1748,7 @@ mod tests {
     fn receipts_and_typing_sit_in_settings_privacy() {
         let mut app = super::super::tests::app();
         app.page = Page::Settings;
+        app.settings_category = Some(crate::model::SettingsCategory::Privacy);
         // The section headings are translated, so pin the interface language
         // rather than reading whatever this machine is set to.
         app.settings.interface_language = Some(crate::i18n::Locale::English);
@@ -1809,6 +1822,7 @@ mod tests {
         // Keep Follow system unique to the open menu while scrolling its choices.
         app.settings.theme = ThemeChoice::Dark;
         app.page = Page::Settings;
+        app.settings_category = Some(crate::model::SettingsCategory::Chats);
         app.custom_themes =
             crate::theme::Catalog::preview(crate::theme::presets().collect(), false);
         let ctx = egui::Context::default();

@@ -11,6 +11,11 @@ use super::widgets;
 
 const TILE: f32 = 56.0;
 
+pub(super) fn editor_rect(ctx: &egui::Context, target: u64) -> Option<Rect> {
+    ctx.data(|data| data.get_temp::<(u64, Rect)>(egui::Id::unique("attachment-editor-stage")))
+        .and_then(|(selected, rect)| (selected == target).then_some(rect))
+}
+
 /// Keep each chat and account's file selection independent.
 fn selection_key(app: &App) -> egui::Id {
     egui::Id::unique(("attachment-review", &app.account().id, &app.open_chat))
@@ -92,6 +97,8 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
     let selection_key = selection_key(app);
     let selected = selected(app, ui.ctx());
     let locale = app.locale;
+    let busy = app.pending_picture_applying();
+    let view_once = app.pending_supports_view_once() || app.pending_view_once;
     let mut send = false;
     let mut remove = None;
     let mut add = false;
@@ -115,7 +122,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
             // and off the bottom of the panel.
             let row = vec2(ui.available_width(), TILE);
             ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
-                let width = (ui.available_width() - 60.0).max(0.0);
+                let width = (ui.available_width() - if view_once { 92.0 } else { 56.0 }).max(0.0);
                 ui.allocate_ui_with_layout(
                     vec2(width, TILE),
                     Layout::left_to_right(Align::Center),
@@ -126,6 +133,9 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                                    let group = (app.pending.len() + 1) as f32
+                                        * (TILE + ui.spacing().item_spacing.x);
+                                    ui.add_space(((width - group) / 2.0).max(0.0));
                                     for (index, item) in app.pending.iter_mut().enumerate() {
                                         let (clicked, removed) = tile(
                                             ui,
@@ -161,17 +171,30 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                             });
                     },
                 );
-                send = theme::circle_button(
-                    ui,
-                    Icon::Send,
-                    44.0,
-                    palette.accent,
-                    palette.accent_hover,
-                    palette.on_accent,
-                    crate::i18n::gettext(app.locale, "Send").as_ref(),
-                )
-                .tab_stop(Stop::Send)
-                .clicked();
+                if view_once
+                    && super::conversation::view_once_button(app, ui)
+                        .tab_stop(Stop::ViewOnce)
+                        .clicked()
+                {
+                    app.actions
+                        .push(Action::SetPendingViewOnce(!app.pending_view_once));
+                }
+                if busy {
+                    ui.add_sized(vec2(44.0, 44.0), egui::Spinner::new())
+                        .on_hover_text(crate::i18n::gettext(locale, "Applying picture edits…"));
+                } else {
+                    send = theme::circle_button(
+                        ui,
+                        Icon::Send,
+                        44.0,
+                        palette.accent,
+                        palette.accent_hover,
+                        palette.on_accent,
+                        crate::i18n::gettext(locale, "Send").as_ref(),
+                    )
+                    .tab_stop(Stop::Send)
+                    .clicked();
+                }
             });
         });
     if let Some(index) = remove {
@@ -293,43 +316,89 @@ fn tile(
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let selected = selected(app, ui.ctx());
+    let can_send = !app.pending_picture_applying();
     let Some(item) = app.pending.get_mut(selected) else {
         return;
     };
     let target = item.id;
     let can_edit = editable(&item.item);
     let name = file_name(&item.item);
-    let mut edit = false;
-    let mut close = false;
+    let mut actions = Vec::new();
+    let stage = ui.available_rect_before_wrap();
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(egui::Id::unique("attachment-editor-stage"), (target, stage))
+    });
     ui.painter()
         .rect_filled(ui.available_rect_before_wrap(), 0.0, palette.surface);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(8.0);
-            close = theme::icon_button(
-                ui,
-                Icon::X,
-                20.0,
-                palette.secondary,
-                palette.text,
-                &crate::i18n::gettext(app.locale, "Discard attachments"),
-            )
-            .tab_stop(Stop::ReviewClose)
-            .clicked();
-            if can_edit {
-                edit = theme::icon_button(
-                    ui,
-                    Icon::Pencil,
-                    20.0,
-                    palette.secondary,
-                    palette.text,
-                    &crate::i18n::gettext(app.locale, "Edit picture"),
-                )
-                .tab_stop(Stop::ReviewEdit)
-                .clicked();
+        ui.add_space(10.0);
+        if theme::icon_button(
+            ui,
+            Icon::X,
+            20.0,
+            palette.secondary,
+            palette.text,
+            &crate::i18n::gettext(app.locale, "Discard attachments"),
+        )
+        .tab_stop(Stop::ReviewClose)
+        .clicked()
+        {
+            actions.push(Action::ClearPending);
+        }
+        if can_edit {
+            if ui
+                .add_enabled_ui(can_send, |ui| {
+                    theme::soft_button(
+                        ui,
+                        &palette,
+                        Some(Icon::Pencil),
+                        &crate::i18n::gettext(app.locale, "Edit picture"),
+                        false,
+                    )
+                    .tab_stop(Stop::ReviewEdit)
+                })
+                .inner
+                .clicked()
+            {
+                actions.push(Action::EditPicture(target));
             }
-        });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(10.0);
+                for (icon, label, stop, action) in [
+                    (
+                        Icon::Download,
+                        "Save picture as…",
+                        Stop::ReviewSave,
+                        Action::SavePendingPicture(target),
+                    ),
+                    (
+                        Icon::Copy,
+                        "Copy picture",
+                        Stop::ReviewCopy,
+                        Action::CopyPendingPicture(target),
+                    ),
+                ] {
+                    if ui
+                        .add_enabled_ui(can_send, |ui| {
+                            theme::icon_button(
+                                ui,
+                                icon,
+                                19.0,
+                                palette.secondary,
+                                palette.text,
+                                &crate::i18n::gettext(app.locale, label),
+                            )
+                            .tab_stop(stop)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        actions.push(action);
+                    }
+                }
+            });
+        }
     });
     let rect = ui.available_rect_before_wrap().shrink(20.0);
     if rect.is_positive() {
@@ -366,12 +435,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
-    if edit {
-        app.actions.push(Action::EditPicture(target));
-    }
-    if close {
-        app.actions.push(Action::ClearPending);
-    }
+    app.actions.extend(actions);
 }
 
 /// File inspection happens off the UI thread; only the selected file's answer is retained.

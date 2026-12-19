@@ -2,6 +2,7 @@
 
 pub mod accounts;
 mod attachment_preview;
+mod attachments;
 mod blocking;
 pub mod call;
 pub mod calls;
@@ -27,10 +28,12 @@ pub mod message_info;
 pub mod new_group;
 pub(crate) mod overlay;
 pub mod pane;
+mod pdf;
 pub mod picker;
 pub mod polls;
 pub mod rail;
 pub mod settings;
+mod status;
 pub mod update;
 pub mod updates;
 mod viewfinder;
@@ -43,6 +46,10 @@ use crate::app::App;
 use crate::backend::LinkStatus;
 use crate::model::{Action, Page, SidebarDisplayMode, ToastKind};
 use crate::theme::{self, Icon};
+
+pub(crate) const STATUS_PRIVACY_SEARCH: &str = "status-privacy-search";
+pub(crate) const STATUS_REPLY: &str = "status-reply";
+pub(crate) const STATUS_TEXT_DRAFT: &str = "status-text-draft";
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
@@ -63,15 +70,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     keys::handle(app, ctx);
-    history_buttons(app, ctx);
+    if app.pdf_preview.is_none() {
+        history_buttons(app, ctx);
+    }
     let main_navigation = app.is_linked()
-        && app.chat_view()
+        && (app.chat_view() || app.page == Page::Communities)
         && app.dialog.is_none()
         && !app.show_update
         && app.picker.is_none()
         && app.reaction_target.is_none()
         && app.recording.is_none()
         && app.image_preview.is_none()
+        && app.pdf_preview.is_none()
         && app.picture_edit.is_none()
         && app.camera.is_none()
         && app.sticker_view.is_none()
@@ -113,6 +123,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         NarrowView::Detail
     });
     let slide = narrow_slide(ctx, view);
+    if !main_navigation
+        || slide.is_some()
+        || (narrow && (app.chat_search_visible() || app.info_visible()))
+    {
+        app.drop_position = None;
+    }
     // A call the reader stepped away from keeps a strip along the bottom.
     call::strip(app, ui);
     match slide {
@@ -129,8 +145,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     call::show(app, ctx);
     image_editor::show(app, ctx);
     viewfinder::show(app, ctx);
+    pdf::show(app, ctx);
     overlay::finish(ctx);
-    drop_target(app, ctx);
     toasts(app, ctx);
     focus_ring(app, ctx);
     announce(app, ctx);
@@ -142,11 +158,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 /// buttons, its rows and the rail beside it lead on to the rest.
 fn list_pane_only(app: &App) -> bool {
     match app.page {
-        Page::Chats => app.current_chat().is_none(),
+        Page::Chats => app.new_chat_in_sidebar() || app.current_chat().is_none(),
         Page::Calls => app.current_chat().is_none() || !app.call_picked(),
         Page::Updates => app.status_viewer.is_none() && !app.status_composing,
         Page::Communities => app.current_chat().is_none() && app.selected_community.is_none(),
-        Page::Settings | Page::Wallpaper => false,
+        Page::Settings | Page::Wallpaper | Page::Status => false,
     }
 }
 
@@ -159,6 +175,56 @@ fn announce(app: &mut App, ctx: &egui::Context) {
 /// The chat list, or the open chat or page with the list beside it unless
 /// the window is narrow.
 fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
+    if app.page == Page::Settings {
+        let split = settings::split(app, ui.ctx());
+        let mut frame = central_frame(app);
+        if split {
+            rail::show(app, ui, false);
+            settings::show_sidebar(app, ui);
+            frame.fill = app.palette.window;
+        }
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            if split {
+                settings::show_detail(app, ui);
+            } else {
+                settings::show(app, ui);
+            }
+        });
+        return;
+    }
+    if app.page == Page::Status {
+        if macos_title_strip(app, ui.ctx()) {
+            title_strip(app, ui);
+        }
+        if app.selected_status.is_none() && app.status_composer.is_none() {
+            rail::show(app, ui, false);
+        }
+        let mut frame = central_frame(app);
+        if let Some(background) = status::viewer_background(app) {
+            frame.fill = background;
+        }
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let top = ui.max_rect();
+            caption_drag(
+                ui,
+                egui::Rect::from_min_size(top.min, vec2(top.width(), theme::TOP_BAR_HEIGHT)),
+            );
+            let ctx = ui.ctx();
+            let footprint = theme::caption_footprint(ctx);
+            let lights = if theme::traffic_light_inset(ctx) > 0.0 {
+                title_strip_height(ctx)
+            } else {
+                0.0
+            };
+            let inset = top.top() - ctx.content_rect().top();
+            let reserved = footprint.height.max(lights);
+            if reserved > 0.0 {
+                ui.add_space((reserved + ui.spacing().item_spacing.y - inset).max(0.0));
+            }
+            status::show(app, ui);
+        });
+        return;
+    }
     if list_only {
         chats::full_show(app, ui);
         return;
@@ -170,6 +236,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
     // step aside while the panel is open. The Calls tab's history needs the
     // full list pane: only the chats collapse into the rail's avatars.
     let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded
+        || app.new_chat_in_sidebar()
         || matches!(app.page, Page::Calls | Page::Updates | Page::Communities);
     let mut list_width = chats::compact_width(ui.ctx());
     if full_list {
@@ -199,7 +266,6 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                 egui::Rect::from_min_size(top.min, vec2(top.width(), theme::TOP_BAR_HEIGHT)),
             );
             match app.page {
-                Page::Settings => settings::show(app, ui),
                 Page::Chats => conversation::show(app, ui),
                 // The open chat stays beside the call history.
                 Page::Calls if app.current_chat().is_some() => conversation::show(app, ui),
@@ -217,6 +283,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                     communities::show(app, ui);
                 }
                 Page::Wallpaper => settings::wallpaper_show(app, ui),
+                Page::Settings | Page::Status => unreachable!("handled before chat layout"),
             }
         });
     if let Some(region) = search_overlay {
@@ -546,35 +613,90 @@ fn focus_ring(app: &App, ctx: &egui::Context) {
     ctx.data_mut(|data| data.insert_temp(focus_ring_id().with("layer"), response.layer_id));
 }
 
-/// Shows where dragged files will be sent.
-fn drop_target(app: &mut App, ctx: &egui::Context) {
-    if !app.dropping {
+pub(crate) fn file_drop_position(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let (hovering, dropped) = ctx.input(|input| {
+        (
+            !input.raw.hovered_files.is_empty(),
+            !input.raw.dropped_files.is_empty(),
+        )
+    });
+    if !hovering && !dropped {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(origin) = ctx.input(|input| input.viewport().inner_rect.map(|rect| rect.min)) {
+        // Explorer's OLE drag does not send the window normal mouse moves.
+        if hovering {
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+        }
+        let mut screen = windows::Win32::Foundation::POINT::default();
+        // SAFETY: GetCursorPos writes to the initialized POINT for this call.
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut screen) }.is_ok() {
+            let pixels = vec2(screen.x as f32, screen.y as f32);
+            return Some(egui::Pos2::ZERO + pixels / ctx.pixels_per_point() - origin.to_vec2());
+        }
+    }
+    // Avoid using stale pointer coordinates from before the drag entered.
+    ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerMoved(point) => Some(Some(*point)),
+                egui::Event::PointerGone => Some(None),
+                _ => None,
+            })
+            .flatten()
+    })
+}
+
+fn accepts_file_drop(
+    app: &mut App,
+    ui: &egui::Ui,
+    chat: &crate::model::Chat,
+    rect: egui::Rect,
+) -> bool {
+    let hit = rect.intersect(ui.clip_rect());
+    if ui.is_enabled()
+        && app.drop_position.is_some_and(|pos| hit.contains(pos))
+        && chat.can_send()
+        && (!chat.locked || app.locked_folder_open())
+    {
+        app.drop_chat = Some(chat.id.clone());
+        return true;
+    }
+    false
+}
+
+fn paint_conversation_drop(app: &App, ui: &egui::Ui, area: egui::Rect) {
+    let rect = area.shrink(16.0);
+    if !rect.is_positive() || ui.input(|input| !input.raw.dropped_files.is_empty()) {
         return;
     }
     let palette = app.palette;
-    let name = app
-        .current_chat()
-        .map(|chat| app.chat_title(chat))
-        .unwrap_or_default();
-    egui::Area::new(egui::Id::unique("drop-target"))
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .order(egui::Order::Foreground)
-        .interactable(false)
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(palette.overlay)
-                .stroke(Stroke::new(2.0, palette.accent))
-                .corner_radius(CornerRadius::same(theme::RADIUS + 4))
-                .inner_margin(Margin::symmetric(28, 20))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        theme::icon(ui, Icon::Paperclip, 28.0, palette.accent);
-                        let drop_text = crate::i18n::gettext(app.locale, "Drop to send to {name}")
-                            .replace("{name}", &name);
-                        theme::text(ui, drop_text, theme::semibold(15.0), palette.text);
-                    });
-                });
-        });
+    let ui_layer = ui.layer_id();
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            ui_layer.id.with("file-drop"),
+        ))
+        .with_clip_rect(area.intersect(ui.clip_rect()));
+    painter.rect(
+        rect,
+        CornerRadius::same(theme::RADIUS),
+        palette.surface,
+        Stroke::new(2.0, palette.accent),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        crate::i18n::gettext(app.locale, "Drop files here"),
+        theme::semibold(18.0),
+        palette.text,
+    );
 }
 
 /// Connection and history-sync banner.
@@ -877,6 +999,7 @@ pub fn macos_title_strip(app: &App, ctx: &egui::Context) -> bool {
         return false;
     }
     let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded
+        || app.new_chat_in_sidebar()
         || matches!(app.page, Page::Calls | Page::Updates | Page::Communities);
     // The info panel can push the rail aside, as `main_view` decides.
     let crowded = app.info_visible()

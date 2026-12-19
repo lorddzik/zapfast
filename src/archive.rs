@@ -22,7 +22,9 @@ mod encryption;
 pub use encryption::{archive_key_identity, copy_archive_key, forget_archive_key};
 mod favorites;
 pub use favorites::Favorite;
+mod chat_lists;
 mod labels;
+mod member_tags;
 pub use labels::{DEFAULT_COLOR, LABEL_LIMIT, NAME_LIMIT};
 mod pins;
 pub use pins::{Pinned, Pinner};
@@ -33,9 +35,11 @@ mod reconcile;
 mod reconcile_tests;
 mod stars;
 mod stickers;
+mod updates;
 pub use polls::PollVote;
 pub use stars::Starred;
 pub use stickers::FavoriteSticker;
+pub(crate) use updates::ArchivedStatus;
 
 /// Outcome of deleting or clearing a chat.
 #[derive(Clone, Debug, Default)]
@@ -61,6 +65,16 @@ pub struct ArchivedSticker {
     pub last_used: i64,
     pub path: std::path::PathBuf,
     pub raw: Option<Vec<u8>>,
+}
+
+pub(crate) struct ArchivedStickerSound {
+    pub chat: String,
+    pub id: String,
+    pub sender: String,
+    pub from_me: bool,
+    pub image_path: Option<std::path::PathBuf>,
+    pub audio_path: Option<std::path::PathBuf>,
+    pub raw: Vec<u8>,
 }
 
 pub struct Archive {
@@ -136,6 +150,24 @@ CREATE TABLE IF NOT EXISTS chats (
     muted_until INTEGER,
     locked INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS status_updates (
+    author TEXT NOT NULL,
+    id TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    own INTEGER NOT NULL,
+    seen INTEGER NOT NULL,
+    raw BLOB,
+    PRIMARY KEY (author, id)
+);
+CREATE INDEX IF NOT EXISTS status_updates_by_time ON status_updates(timestamp);
+CREATE TABLE IF NOT EXISTS channel_posts (
+    chat TEXT NOT NULL,
+    id TEXT NOT NULL,
+    server_id TEXT NOT NULL,
+    reactions TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (chat, server_id)
+);
+CREATE INDEX IF NOT EXISTS channel_posts_by_id ON channel_posts(chat, id);
 CREATE TABLE IF NOT EXISTS messages (
     chat TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -152,6 +184,10 @@ CREATE TABLE IF NOT EXISTS messages (
     PRIMARY KEY (chat, id)
 );
 CREATE INDEX IF NOT EXISTS messages_by_time ON messages (chat, timestamp);
+CREATE TRIGGER IF NOT EXISTS channel_post_removed AFTER DELETE ON messages
+WHEN OLD.chat LIKE '%@newsletter' BEGIN
+    DELETE FROM channel_posts WHERE chat = OLD.chat AND id = OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS motion_clips (
     chat TEXT NOT NULL,
     parent TEXT NOT NULL,
@@ -434,6 +470,8 @@ fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
                 what: "unreadable".into(),
             });
             Some(LastMessage {
+                call: content.call_status(),
+                attachment: content.attachment_preview(),
                 labelled: content.labelled(),
                 from_me: row.get(8)?,
                 sender: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
@@ -462,6 +500,7 @@ fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
         locked: row.get(17)?,
         last,
         participants: serde_json::from_str(&participants).unwrap_or_default(),
+        member_tags: Default::default(),
         read_only: row.get(14)?,
         labels: Vec::new(),
         ephemeral_expiration: row.get::<_, Option<u32>>(16)?,
@@ -704,6 +743,8 @@ impl Archive {
         register_search_key(&connection)?;
         connection.execute_batch(SCHEMA)?;
         connection.execute_batch(labels::SCHEMA)?;
+        connection.execute_batch(chat_lists::SCHEMA)?;
+        connection.execute_batch(member_tags::SCHEMA)?;
         connection.execute_batch(polls::SCHEMA)?;
         connection.execute_batch(drafts::SCHEMA)?;
         connection.execute_batch(stickers::SCHEMA)?;
@@ -1754,6 +1795,28 @@ impl Archive {
             params![lid_chat, phone_chat],
         )?;
         transaction.execute(
+            "INSERT INTO whatsapp_list_members SELECT list, ?2, member, updated_at
+             FROM whatsapp_list_members WHERE chat = ?1
+             ON CONFLICT(chat, list) DO UPDATE SET member = excluded.member, updated_at = excluded.updated_at
+             WHERE excluded.updated_at > whatsapp_list_members.updated_at",
+            params![lid_chat, phone_chat],
+        )?;
+        transaction.execute(
+            "INSERT INTO group_member_tags SELECT chat, ?2, tag, updated_at
+             FROM group_member_tags WHERE member = ?1
+             ON CONFLICT(chat, member) DO UPDATE SET tag = excluded.tag, updated_at = excluded.updated_at
+             WHERE excluded.updated_at > group_member_tags.updated_at",
+            params![lid_chat, phone_chat],
+        )?;
+        transaction.execute(
+            "DELETE FROM whatsapp_list_members WHERE chat = ?1",
+            params![lid_chat],
+        )?;
+        transaction.execute(
+            "DELETE FROM group_member_tags WHERE member = ?1",
+            params![lid_chat],
+        )?;
+        transaction.execute(
             "INSERT INTO drafts (chat, text, updated_at) SELECT ?2, text, updated_at FROM drafts WHERE chat = ?1
              ON CONFLICT(chat) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at
              WHERE excluded.updated_at > drafts.updated_at",
@@ -2425,6 +2488,17 @@ impl Archive {
             .prepare("SELECT chat, id, raw FROM messages WHERE raw IS NOT NULL")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
+    }
+
+    /// Unedited channel posts whose question and reply metadata can be recovered.
+    pub fn channel_messages_with_raw(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let mut query = self.connection.prepare(
+            "SELECT chat, id, raw FROM messages
+             WHERE chat LIKE '%@newsletter' AND raw IS NOT NULL AND edited = 0",
+        )?;
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
     }
 
     /// Video messages with their raw protobuf.
@@ -3632,6 +3706,22 @@ impl Archive {
         Ok(disabled)
     }
 
+    pub(crate) fn set_default_message_timer_at(&self, seconds: u32, timestamp: i64) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO meta (key, value)
+             SELECT 'default_ephemeral_expiration', ?1
+             WHERE ?2 >= COALESCE((SELECT CAST(value AS INTEGER) FROM meta
+                                   WHERE key = 'default_ephemeral_setting_timestamp'), 0)
+             UNION ALL
+             SELECT 'default_ephemeral_setting_timestamp', ?2
+             WHERE ?2 >= COALESCE((SELECT CAST(value AS INTEGER) FROM meta
+                                   WHERE key = 'default_ephemeral_setting_timestamp'), 0)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![seconds.to_string(), timestamp],
+        )?;
+        Ok(())
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.connection.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -3643,7 +3733,7 @@ impl Archive {
     /// Clears all archived data during unlinking.
     pub fn clear(&self) -> Result<()> {
         self.connection.execute_batch(
-            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM statuses; DELETE FROM community_subgroups; DELETE FROM communities; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
+            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM statuses; DELETE FROM status_updates; DELETE FROM whatsapp_list_members; DELETE FROM whatsapp_lists; DELETE FROM group_member_tags; DELETE FROM community_subgroups; DELETE FROM communities; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
         )
     }
 }
@@ -3689,6 +3779,36 @@ fn status_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StatusUpdate> {
         viewed: row.get::<_, i64>(7)? != 0,
         download_failed: row.get::<_, i64>(8)? != 0,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_default_timer_result_cannot_overwrite_a_newer_phone_setting() {
+    let archive = Archive::in_memory().unwrap();
+    archive.set_default_message_timer_at(86_400, 200).unwrap();
+    archive.set_default_message_timer_at(0, 100).unwrap();
+    assert_eq!(
+        archive
+            .meta("default_ephemeral_expiration")
+            .unwrap()
+            .as_deref(),
+        Some("86400")
+    );
+    archive.set_default_message_timer_at(0, 300).unwrap();
+    assert_eq!(
+        archive
+            .meta("default_ephemeral_setting_timestamp")
+            .unwrap()
+            .as_deref(),
+        Some("300")
+    );
+    assert_eq!(
+        archive
+            .meta("default_ephemeral_expiration")
+            .unwrap()
+            .as_deref(),
+        Some("0")
+    );
 }
 
 #[cfg(test)]
@@ -4215,6 +4335,19 @@ pub(crate) mod tests {
         archive.star("1@s.whatsapp.net", "m1", 500).unwrap();
         archive.set_locked("1@s.whatsapp.net", true).unwrap();
         assert!(archive.starred(50).unwrap().is_empty());
+        assert_eq!(
+            archive
+                .starred_in(Some("1@s.whatsapp.net"), 50)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            archive
+                .starred_in(Some("2@s.whatsapp.net"), 50)
+                .unwrap()
+                .is_empty()
+        );
         archive.set_locked("1@s.whatsapp.net", false).unwrap();
         assert_eq!(archive.starred(50).unwrap().len(), 1);
     }

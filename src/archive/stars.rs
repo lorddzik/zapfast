@@ -98,18 +98,23 @@ impl Archive {
     /// Every starred message, newest star first, for the list. The message is
     /// read from its own row, so the row has its current words and its menu
     /// every field an in-chat menu has; a message deleted here leaves the list
-    /// on its own. The join on `chats` keeps a locked chat out until the folder
-    /// is open.
+    /// on its own. The account-wide list excludes locked chats.
     pub fn starred(&self, limit: usize) -> Result<Vec<Starred>> {
+        self.starred_in(None, limit)
+    }
+
+    /// A chat's own list is requested only from an authorized info panel.
+    pub fn starred_in(&self, chat: Option<&str>, limit: usize) -> Result<Vec<Starred>> {
         let rows: Vec<(i64, String, String)> = {
             let mut statement = self.connection.prepare(
                 "SELECT s.starred_at, s.chat, s.id
                  FROM stars s
-                 JOIN chats c ON c.id = s.chat AND c.locked = 0
+                 JOIN chats c ON c.id = s.chat
                  WHERE s.starred = 1
+                   AND ((?2 IS NULL AND c.locked = 0) OR s.chat = ?2)
                  ORDER BY s.starred_at DESC, s.rowid DESC LIMIT ?1",
             )?;
-            let rows = statement.query_map(params![limit as i64], |row| {
+            let rows = statement.query_map(params![limit as i64, chat], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
             rows.collect::<Result<_>>()?

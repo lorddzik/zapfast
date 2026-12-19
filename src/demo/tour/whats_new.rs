@@ -136,6 +136,8 @@ fn videos(app: &mut App) {
     {
         chat.last_activity = row.timestamp;
         chat.last = Some(crate::model::LastMessage {
+            call: row.content.call_status(),
+            attachment: row.content.attachment_preview(),
             labelled: row.content.labelled(),
             from_me: row.from_me,
             sender: row.sender.clone(),
@@ -271,6 +273,8 @@ pub(super) fn script() -> Vec<Cue> {
 
     // Settings on cards: languages, search, and the light theme.
     add(73.2, Key(K::Comma, command(), "Ctrl + , · Settings"));
+    add(73.5, Move(Label("General")));
+    add(73.9, Click(left));
     add(74.2, Move(Label("English")));
     add(74.6, Click(left));
     add(75.3, Move(Label("Deutsch")));
@@ -278,11 +282,14 @@ pub(super) fn script() -> Vec<Cue> {
     add(76.8, esc("Esc · Close the list"));
     add(77.2, Key(K::F, command(), "Ctrl + F · Search settings"));
     add(80.4, esc("Esc · Clear the search"));
-    add(81.0, Move(Label("Dark")));
-    add(81.4, Click(left));
+    add(80.55, Move(Label("Chat settings")));
+    add(80.9, Click(left));
+    add(81.1, Move(Label("Dark")));
+    add(81.5, Click(left));
     add(81.9, Move(Label("Light")));
     add(82.3, Click(left));
-    add(83.2, esc("Esc · Back to chats"));
+    add(83.2, esc("Esc · Back to settings"));
+    add(83.5, esc("Esc · Back to chats"));
 
     for (start, text) in [
         (6.1, "engine"),
