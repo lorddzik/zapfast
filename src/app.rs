@@ -737,6 +737,8 @@ pub struct App {
     /// the viewer stays on it: leaving the post stops its video, and a post
     /// starts on its own only once per visit, not again when it ends.
     pub(crate) video_status: Option<String>,
+    /// Only the selected, unsent attachment may keep its preview playing.
+    pub(crate) video_attachment: Option<AttachmentId>,
     /// Video to play once its download finishes.
     video_wanted: Option<(ChatId, String)>,
     /// The replied message the keys asked to go to while it was not loaded:
@@ -1338,6 +1340,16 @@ pub struct ComposerMention {
 }
 
 impl Pending {
+    pub(crate) fn video_path(&self) -> Option<&std::path::Path> {
+        let (Self::File(path) | Self::Document(path)) = self else {
+            return None;
+        };
+        mime_guess2::from_path(path)
+            .first()
+            .is_some_and(|mime| mime.type_() == "video")
+            .then_some(path.as_path())
+    }
+
     /// Whether the composer can preview the file as an image.
     pub fn is_picture_file(path: &std::path::Path) -> bool {
         mime_guess2::from_path(path)
@@ -1846,6 +1858,7 @@ impl App {
             video: crate::video::Player::new(waker.clone()),
             video_chat: None,
             video_status: None,
+            video_attachment: None,
             video_wanted: None,
             pending_follow: None,
             voice_chat: None,
@@ -2281,6 +2294,7 @@ impl App {
         self.video.stop();
         self.video_chat = None;
         self.video_status = None;
+        self.video_attachment = None;
         self.video_wanted = None;
         self.motion_playing = None;
         self.voice_chat = None;
@@ -3547,6 +3561,7 @@ impl App {
                 self.video.set_speed(1.0);
             }
             self.video.set_expanded(true);
+            self.video_attachment = None;
             self.video.toggle(&id, &path);
         } else {
             self.video.stop();
@@ -10989,6 +11004,22 @@ impl App {
                     self.play_voice(message, path);
                 }
             }
+            Action::PreviewAttachmentVideo(target) => {
+                if let Some((id, path)) = crate::ui::attachment_preview::selected_video(self, ctx)
+                    && id == target
+                {
+                    let path = path.to_owned();
+                    self.player.stop();
+                    self.cancel_sticker_sound();
+                    self.voice_chat = None;
+                    self.voice_wanted = None;
+                    self.video_wanted = None;
+                    self.video_status = None;
+                    self.video_chat = self.open_chat.clone();
+                    self.video_attachment = Some(id);
+                    self.video.toggle(&format!("attachment:{id}"), &path);
+                }
+            }
             Action::PlayVideo { message, path } => self.play_video(message, path),
             Action::PlayVideoWhenDownloaded(message) => {
                 self.voice_chat = None;
@@ -13633,6 +13664,16 @@ impl App {
     /// Shows the playing video's frames, stops it once its chat is left, and
     /// hands a video it cannot decode to the system player.
     fn tick_video(&mut self, ctx: &egui::Context) {
+        if let Some(target) = self.video_attachment
+            && (self.window_hidden
+                || self.app_lock.is_locked()
+                || self.video.message().is_none()
+                || crate::ui::attachment_preview::selected_video(self, ctx)
+                    .is_none_or(|(id, path)| id != target || self.video.path() != Some(path)))
+        {
+            self.video.stop();
+            self.video_attachment = None;
+        }
         // A status's video plays while the viewer shows its post; leaving the
         // post, the viewer or the page stops it.
         if let Some(id) = self.video_status.clone()
@@ -13671,6 +13712,10 @@ impl App {
         self.video
             .set_expanded(self.image_preview.is_some() || status_video);
         if let Some(crate::video::Notice::Unsupported(path)) = self.video.poll(ctx) {
+            if self.video_attachment.take().is_some() {
+                self.toast_error(crate::i18n::gettext(self.locale, "Preview unavailable"));
+                return;
+            }
             if status_video {
                 self.toast_error(crate::i18n::gettext(
                     self.locale,
@@ -13723,6 +13768,7 @@ impl App {
     /// Plays or pauses a video in its message. A video message, the round
     /// kind, sends its played receipt like a voice message.
     fn play_video(&mut self, message: String, path: PathBuf) {
+        self.video_attachment = None;
         // A status's video plays in the Updates viewer, which no chat owns.
         if self.showing_status(&message) {
             self.player.stop();

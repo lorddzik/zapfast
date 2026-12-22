@@ -650,7 +650,15 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
     size: u64,
     limit: usize,
 ) -> Option<Decoded> {
-    let mut mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
+    let mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
+    decode_mp4_reader(mp4, limit, frame_of)
+}
+
+fn decode_mp4_reader<R: std::io::Read + std::io::Seek>(
+    mut mp4: mp4::Mp4Reader<R>,
+    limit: usize,
+    frame_of: impl Fn(&openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage>,
+) -> Option<Decoded> {
     let (track_id, timescale, shift, end, sps, pps, count) = {
         let track = mp4
             .tracks()
@@ -759,40 +767,129 @@ pub(crate) struct Poster {
     pub width: u32,
     pub height: u32,
     pub seconds: u32,
+    /// An H.264 picture with no sound or a single AAC track.
+    pub inline: bool,
 }
 
 /// Reads the size, length, and a poster frame of the MP4 in `bytes`.
 pub(crate) fn poster(bytes: &[u8]) -> Option<Poster> {
-    let size = bytes.len() as u64;
-    let mp4 = mp4::Mp4Reader::read_header(std::io::Cursor::new(bytes), size).ok()?;
+    read_poster(std::io::Cursor::new(bytes), bytes.len() as u64)
+}
+
+/// Inspect a selected file without reading a whole movie into memory.
+pub(crate) fn file_poster(path: &Path) -> Option<Poster> {
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    read_poster(std::io::BufReader::new(file), size)
+}
+
+fn read_poster<R: std::io::Read + std::io::Seek>(reader: R, size: u64) -> Option<Poster> {
+    let mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
+    // The reader can seek beyond EOF when the index precedes a truncated mdat.
+    if mp4.size() > size || mp4.timescale() == 0 {
+        return None;
+    }
     let track = mp4
         .tracks()
         .values()
         .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))?;
-    let (width, height) = (u32::from(track.width()), u32::from(track.height()));
-    let seconds = mp4.duration().as_secs_f64().round() as u32;
+    let (mut width, mut height) = (u32::from(track.width()), u32::from(track.height()));
+    if width == 0 || height == 0 || track.timescale() == 0 || track.sample_count() == 0 {
+        return None;
+    }
+    let matrix = &track.trak.tkhd.matrix;
+    let turns = crate::video::quarter_turns(matrix.a, matrix.b, matrix.c, matrix.d);
+    if turns % 2 != 0 {
+        std::mem::swap(&mut width, &mut height);
+    }
+    let mut audio = mp4
+        .tracks()
+        .values()
+        .filter(|t| t.track_type().ok() == Some(mp4::TrackType::Audio));
+    let inline = track.media_type().ok() == Some(mp4::MediaType::H264)
+        && mp4
+            .tracks()
+            .values()
+            .filter(|t| t.track_type().ok() == Some(mp4::TrackType::Video))
+            .count()
+            == 1
+        && audio.next().is_none_or(|t| {
+            t.media_type().ok() == Some(mp4::MediaType::AAC)
+                && t.audio_profile().is_ok()
+                && t.sample_count() != 0
+        })
+        && audio.next().is_none();
+    let length = mp4.moov.mvhd.duration as f64 / f64::from(mp4.timescale());
+    let seconds = (length.round() as u32).max(1);
     // A second in, within what a sixty-frame clip costs to decode.
     let frames = (track.frame_rate().round() as usize).clamp(1, 60);
-    let picture = decode_mp4_from(std::io::Cursor::new(bytes), size, frames)
-        .and_then(|decoded| decoded.frames.into_iter().last())
-        .and_then(|(frame, _)| {
-            let [frame_width, frame_height] = frame.resolution();
-            let rgb = frame
-                .pixels()
-                .iter()
-                .flat_map(|pixel| {
-                    let [r, g, b, _] = pixel.to_srgba_unmultiplied();
-                    [r, g, b]
-                })
-                .collect();
-            image::RgbImage::from_raw(frame_width as u32, frame_height as u32, rgb)
-        });
-    (width > 0 && height > 0).then_some(Poster {
+    // Scale and turn the planes directly as in playback. A phone recording
+    // need not allocate a full-resolution RGBA buffer for each poster candidate.
+    let picture = decode_mp4_reader(mp4, frames, |yuv| {
+        crate::video::picture(yuv, turns, MAX_WIDTH)
+    })
+    .and_then(|decoded| decoded.frames.into_iter().last())
+    .and_then(|(frame, _)| {
+        let [frame_width, frame_height] = frame.resolution();
+        let rgb = frame
+            .pixels()
+            .iter()
+            .flat_map(|pixel| {
+                let [r, g, b, _] = pixel.to_srgba_unmultiplied();
+                [r, g, b]
+            })
+            .collect();
+        image::RgbImage::from_raw(frame_width as u32, frame_height as u32, rgb)
+    });
+    Some(Poster {
+        inline: inline && length > 0.0 && picture.is_some(),
         picture,
         width,
         height,
         seconds,
     })
+}
+
+/// A still for other codecs in a recognised MP4. Restrict the optional
+/// decoder to a local movie, never a playlist or a network input.
+pub(crate) fn fallback_poster(path: &Path) -> Option<ColorImage> {
+    if !ffmpeg_present() {
+        return None;
+    }
+    let output = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mov",
+            "-i",
+        ])
+        .arg(path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=320:320:force_original_aspect_ratio=decrease",
+            "-c:v",
+            "png",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let image = image_reader(&output.stdout)?.decode().ok()?.into_rgba8();
+    Some(to_color_image(&image))
 }
 
 /// Frame `index` of a video (or its last, if shorter), for demo posters.

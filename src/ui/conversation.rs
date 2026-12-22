@@ -1583,7 +1583,7 @@ fn mention_picker(app: &mut App, ui: &mut egui::Ui, chat: &Chat, field: egui::Id
 }
 
 /// Review only while the composer can send its staged files.
-fn reviewing_attachments(app: &App, chat: &Chat) -> bool {
+pub(super) fn reviewing_attachments(app: &App, chat: &Chat) -> bool {
     !app.pending.is_empty()
         && chat.can_send()
         && app.selection.is_none()
@@ -2300,6 +2300,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             ui.ctx()
                 .data_mut(|data| data.insert_temp(composer_pill_id(), pill.response.rect));
             if (send_key || send_click) && !app.pending_picture_applying()
+                && super::attachment_preview::video_ready(app, ui.ctx())
                 && (!app.composer.trim().is_empty() || !app.pending.is_empty())
             {
                 let text = std::mem::take(&mut app.composer);

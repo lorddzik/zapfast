@@ -1228,7 +1228,7 @@ impl Reorder {
 
 /// How many quarter turns clockwise a track's matrix rotates the picture.
 /// The matrix is `[a b; c d]` in 16.16 fixed point.
-fn quarter_turns(a: i32, b: i32, c: i32, d: i32) -> u8 {
+pub(crate) fn quarter_turns(a: i32, b: i32, c: i32, d: i32) -> u8 {
     match (a.signum(), b.signum(), c.signum(), d.signum()) {
         (0, 1, -1, 0) => 1,
         (-1, 0, 0, -1) => 2,
@@ -1461,7 +1461,11 @@ pub(crate) fn orientation_turns(orientation: u8) -> u8 {
 
 /// Turns one decoded frame into an upright picture no larger than `side`
 /// on its longest side.
-fn picture(yuv: &openh264::decoder::DecodedYUV<'_>, turns: u8, side: u32) -> Option<ColorImage> {
+pub(crate) fn picture(
+    yuv: &openh264::decoder::DecodedYUV<'_>,
+    turns: u8,
+    side: u32,
+) -> Option<ColorImage> {
     use openh264::formats::YUVSource;
 
     let (width, height) = yuv.dimensions();

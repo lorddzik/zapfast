@@ -16,6 +16,7 @@ pub enum Stop {
     ReviewRemove(usize),
     ReviewAdd,
     ReviewEdit,
+    ReviewVideo,
     ReviewCopy,
     ReviewSave,
     ReviewClose,

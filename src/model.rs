@@ -3598,6 +3598,8 @@ pub enum Action {
     StopVoice,
     /// Sets the voice playback speed to one of the supported speeds.
     SetVoiceSpeed(f32),
+    /// Plays or pauses a local attachment without touching message receipts.
+    PreviewAttachmentVideo(u64),
     /// Plays or pauses a downloaded video inside its message.
     PlayVideo {
         message: String,

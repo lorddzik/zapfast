@@ -380,6 +380,10 @@ fn failure_text(locale: crate::i18n::Locale, failure: &str) -> String {
             "Still fetching from your phone. Try again in a moment",
         ),
         "Upload cancelled" => crate::i18n::gettext(locale, "Upload cancelled"),
+        INVALID_VIDEO => crate::i18n::gettext(
+            locale,
+            "Cannot read this MP4. Check the file or attach it as a document.",
+        ),
         "The application is shutting down" => {
             crate::i18n::gettext(locale, "The application is shutting down")
         }
@@ -15701,24 +15705,11 @@ async fn upload_media(
     if uploading.cancelled() {
         return Err(UPLOAD_CANCELLED.to_owned());
     }
-    let file_length = bytes.len() as u64;
-    let encrypted = tokio::task::spawn_blocking(move || {
-        whatsapp_rust::wacore::upload::encrypt_media_with_key_and_sidecar(
-            &bytes, media_type, None, None,
-        )
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
-    let info = whatsapp_rust::wacore::upload::EncryptedMediaInfo {
-        media_key: encrypted.media_key,
-        file_sha256: encrypted.file_sha256,
-        file_enc_sha256: encrypted.file_enc_sha256,
-        file_length,
-        streaming_sidecar: encrypted.streaming_sidecar,
-    };
+    let (data, info) = tokio::task::spawn_blocking(move || encrypt_upload(bytes, media_type))
+        .await
+        .map_err(|error| error.to_string())??;
     let source = Counted {
-        data: Arc::new(encrypted.data_to_upload),
+        data: Arc::new(data),
         progress: Arc::clone(&uploading.progress),
         gate: uploading.gate.clone(),
     };
@@ -15726,6 +15717,24 @@ async fn upload_media(
         .upload_stream(source, info, media_type)
         .await
         .map_err(|error| error.to_string())
+}
+
+fn encrypt_upload(
+    bytes: Vec<u8>,
+    media_type: MediaType,
+) -> Result<(Vec<u8>, whatsapp_rust::wacore::upload::EncryptedMediaInfo), String> {
+    let file_length = bytes.len() as u64;
+    let encrypted =
+        whatsapp_rust::wacore::upload::encrypt_media_owned(bytes, media_type, None, None)
+            .map_err(|error| error.to_string())?;
+    let info = whatsapp_rust::wacore::upload::EncryptedMediaInfo {
+        media_key: encrypted.media_key,
+        file_sha256: encrypted.file_sha256,
+        file_enc_sha256: encrypted.file_enc_sha256,
+        file_length,
+        streaming_sidecar: encrypted.streaming_sidecar,
+    };
+    Ok((encrypted.data_to_upload, info))
 }
 
 /// Uploads a recording and builds a push-to-talk message with waveform.
@@ -15845,60 +15854,14 @@ async fn prepare_media(
             file_name: None,
         });
     }
-    let size = bytes.len() as u64;
-    let mime_owned = mime.to_owned();
     if whatsapp_video_mime(mime) {
-        // The picture, size, and length phones show before downloading it.
-        // Reading a second of frames takes a moment, so off the runtime.
-        let poster = {
-            let bytes = bytes.clone();
-            tokio::task::spawn_blocking(move || crate::animation::poster(&bytes))
-                .await
-                .ok()
-                .flatten()
-        };
-        let thumbnail = poster
-            .as_ref()
-            .and_then(|poster| poster.picture.clone())
-            .and_then(|picture| thumbnail_jpeg(&image::DynamicImage::ImageRgb8(picture)));
-        let size_in_pixels = poster.as_ref().map(|poster| (poster.width, poster.height));
-        let seconds = poster.as_ref().map(|poster| poster.seconds);
-        let upload = upload_media(client, bytes.clone(), MediaType::Video, uploading).await?;
-        let mut message = video_message(upload, {
-            let mut options = VideoOptions::default()
-                .with_mimetype(mime_owned.clone())
-                .with_gif_playback(gif);
-            options.jpeg_thumbnail = thumbnail.clone();
-            options.duration_seconds = seconds;
-            options
-        });
-        if let (Some(video), Some((width, height))) =
-            (message.video_message.as_option_mut(), size_in_pixels)
-        {
-            video.width = Some(width);
-            video.height = Some(height);
-        }
-        return Ok(Prepared {
-            message,
-            content: Content::Video {
-                caption: None,
-                media: media(
-                    Some(&mime_owned),
-                    Some(size),
-                    size_in_pixels.map(|(width, _)| width),
-                    size_in_pixels.map(|(_, height)| height),
-                ),
-                seconds,
-                gif,
-                note: false,
-            },
-            thumbnail,
-            bytes,
-            mime: mime_owned,
-            file_name: file_name.map(str::to_owned),
-        });
+        return prepare_video(bytes, file_name, gif, |data, kind| {
+            upload_media(client, data, kind, uploading)
+        })
+        .await;
     }
     if let Some(audio_mime) = whatsapp_audio_mime(mime) {
+        let size = bytes.len() as u64;
         let mime_owned = audio_mime.to_owned();
         let upload = upload_media(client, bytes.clone(), MediaType::Audio, uploading).await?;
         let message = audio_message(
@@ -15924,6 +15887,72 @@ async fn prepare_media(
     prepare_document(client, bytes, mime, file_name, uploading).await
 }
 
+const INVALID_VIDEO: &str = "Cannot read this MP4. Check the file or attach it as a document.";
+
+/// Reinspect the actual bytes at send time, even if the file has changed since review.
+async fn prepare_video<F>(
+    bytes: Vec<u8>,
+    file_name: Option<&str>,
+    gif: bool,
+    upload: impl FnOnce(Vec<u8>, MediaType) -> F,
+) -> Result<Prepared, String>
+where
+    F: std::future::Future<Output = Result<whatsapp_rust::upload::UploadResponse, String>>,
+{
+    let (bytes, poster) = tokio::task::spawn_blocking(move || {
+        let poster = crate::animation::poster(&bytes);
+        (bytes, poster)
+    })
+    .await
+    .map_err(|_| INVALID_VIDEO.to_owned())?;
+    let poster = poster.ok_or(INVALID_VIDEO)?;
+    if !poster.inline {
+        if gif {
+            return Err(INVALID_VIDEO.to_owned());
+        }
+        let uploaded = upload(bytes.clone(), MediaType::Document).await?;
+        return Ok(uploaded_document(uploaded, bytes, "video/mp4", file_name));
+    }
+    let size = bytes.len() as u64;
+    let mime_owned = "video/mp4".to_owned();
+    let thumbnail = poster
+        .picture
+        .and_then(|picture| thumbnail_jpeg(&image::DynamicImage::ImageRgb8(picture)));
+    let seconds = Some(poster.seconds);
+    let upload = upload(bytes.clone(), MediaType::Video).await?;
+    let mut message = video_message(upload, {
+        let mut options = VideoOptions::default()
+            .with_mimetype(mime_owned.clone())
+            .with_gif_playback(gif);
+        options.jpeg_thumbnail = thumbnail.clone();
+        options.duration_seconds = seconds;
+        options
+    });
+    if let Some(video) = message.video_message.as_option_mut() {
+        video.width = Some(poster.width);
+        video.height = Some(poster.height);
+    }
+    Ok(Prepared {
+        message,
+        content: Content::Video {
+            caption: None,
+            media: media(
+                Some(&mime_owned),
+                Some(size),
+                Some(poster.width),
+                Some(poster.height),
+            ),
+            seconds,
+            gif,
+            note: false,
+        },
+        thumbnail,
+        bytes,
+        mime: mime_owned,
+        file_name: file_name.map(str::to_owned),
+    })
+}
+
 /// Uploads a file as a document: its own bytes, name and type, whatever it
 /// holds, so a picture keeps its quality, transparency and metadata.
 async fn prepare_document(
@@ -15933,9 +15962,18 @@ async fn prepare_document(
     file_name: Option<&str>,
     uploading: Option<&Uploading>,
 ) -> Result<Prepared, String> {
+    let upload = upload_media(client, bytes.clone(), MediaType::Document, uploading).await?;
+    Ok(uploaded_document(upload, bytes, mime, file_name))
+}
+
+fn uploaded_document(
+    upload: whatsapp_rust::upload::UploadResponse,
+    bytes: Vec<u8>,
+    mime: &str,
+    file_name: Option<&str>,
+) -> Prepared {
     let size = bytes.len() as u64;
     let mime_owned = mime.to_owned();
-    let upload = upload_media(client, bytes.clone(), MediaType::Document, uploading).await?;
     let name = file_name.unwrap_or("file").to_owned();
     let message = document_message(
         upload,
@@ -15944,7 +15982,7 @@ async fn prepare_document(
             .with_file_name(name.clone())
             .with_title(name.clone()),
     );
-    Ok(Prepared {
+    Prepared {
         message,
         content: Content::Document {
             media: media(Some(&mime_owned), Some(size), None, None),
@@ -15956,7 +15994,7 @@ async fn prepare_document(
         bytes,
         mime: mime_owned,
         file_name: Some(name),
-    })
+    }
 }
 
 /// Uploads a WebP sticker and builds its message without a library builder.
@@ -17797,6 +17835,152 @@ mod tests {
         for document in ["clip.mov", "clip.webm", "clip.mkv", "clip.avi", "clip.wmv"] {
             assert!(!video(document), "{document}");
         }
+    }
+
+    // Stop at the upload boundary, before a client or network is needed.
+    async fn video_upload_kind(bytes: &[u8], gif: bool) -> Option<MediaType> {
+        let mut observed = None;
+        let result = prepare_video(bytes.to_vec(), Some("clip.mp4"), gif, |data, kind| {
+            assert!(data == bytes, "the upload must keep the original file");
+            observed = Some(kind);
+            std::future::ready(Err("mock upload".to_owned()))
+        })
+        .await;
+        assert!(result.is_err());
+        observed
+    }
+
+    #[tokio::test]
+    async fn video_upload_checks_tracks_and_rejects_incomplete_mp4() {
+        let bytes = include_bytes!("../../tests/fixtures/video/sample.mp4");
+        assert_eq!(
+            video_upload_kind(bytes, false).await,
+            Some(MediaType::Video)
+        );
+        let mut other_audio = bytes.to_vec();
+        let at = bytes.windows(4).position(|s| s == b"mp4a").unwrap();
+        other_audio[at..at + 4].copy_from_slice(b"Opus");
+        assert_eq!(
+            video_upload_kind(&other_audio, false).await,
+            Some(MediaType::Document)
+        );
+        assert_eq!(video_upload_kind(&bytes[..128], false).await, None);
+        assert_eq!(video_upload_kind(b"not an mp4", false).await, None);
+        assert_eq!(video_upload_kind(bytes, true).await, Some(MediaType::Video));
+    }
+
+    #[tokio::test]
+    #[ignore = "generates synthetic video with local FFmpeg"]
+    async fn synthetic_33s_video_survives_resumed_upload() {
+        use std::io::Read;
+        use whatsapp_rust::wacore::{download::DownloadUtils, upload::UploadSource};
+        let dir = tempfile::tempdir().unwrap();
+        for (audio, kind) in [("aac", MediaType::Video), ("libopus", MediaType::Document)] {
+            let path = dir.path().join(format!("{audio}.mp4"));
+            assert!(
+                std::process::Command::new("ffmpeg")
+                    .args([
+                        "-nostdin",
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc2=size=320x180:rate=10",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=440:sample_rate=48000",
+                        "-t",
+                        "33",
+                        "-c:v",
+                        "libx264",
+                        "-threads",
+                        "2",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        audio,
+                        "-movflags",
+                        "+faststart"
+                    ])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let bytes = std::fs::read(&path).unwrap();
+            let poster = crate::animation::file_poster(&path).unwrap();
+            let mut player = crate::video::Frames::open(&path, 160);
+            assert_eq!(player.by_ref().count(), 330, "all local video frames play");
+            assert_eq!(player.length, Some(Duration::from_secs(33)));
+            assert_eq!(
+                (poster.width, poster.height, poster.seconds),
+                (320, 180, 33)
+            );
+            assert!(poster.picture.is_some());
+            assert_eq!(video_upload_kind(&bytes, false).await, Some(kind));
+            assert_eq!(
+                video_upload_kind(&bytes[..bytes.len() - 1], false).await,
+                None
+            );
+            let (data, info) = encrypt_upload(bytes.clone(), kind).unwrap();
+            assert_eq!(info.file_length, bytes.len() as u64);
+            assert_eq!(info.streaming_sidecar.is_some(), kind == MediaType::Video);
+            let (sender, _events) = std::sync::mpsc::channel();
+            let source = Counted {
+                data: Arc::new(data),
+                progress: Arc::new(std::sync::Mutex::new(progress(sender))),
+                gate: UploadGate::default(),
+            };
+            let mut received = Vec::new();
+            source
+                .reader_from(0)
+                .unwrap()
+                .take(65_537)
+                .read_to_end(&mut received)
+                .unwrap();
+            source
+                .reader_from(received.len() as u64)
+                .unwrap()
+                .read_to_end(&mut received)
+                .unwrap();
+            assert_eq!(received.len() as u64, source.len());
+            let plain =
+                DownloadUtils::verify_and_decrypt(&received, &info.media_key, kind).unwrap();
+            assert!(plain == bytes, "mock recipient got different bytes");
+        }
+        // An MP4 without an AVC track can still show a local still. Its
+        // bytes must not be relabelled as an inline H.264 video.
+        let other = dir.path().join("mpeg4.mp4");
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x90:rate=10",
+                    "-t",
+                    "1",
+                    "-c:v",
+                    "mpeg4"
+                ])
+                .arg(&other)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let poster = crate::animation::file_poster(&other).unwrap();
+        assert!(!poster.inline && poster.picture.is_none());
+        assert!(crate::animation::fallback_poster(&other).is_some());
+        let bytes = std::fs::read(&other).unwrap();
+        assert_eq!(
+            video_upload_kind(&bytes, false).await,
+            Some(MediaType::Document)
+        );
     }
 
     #[tokio::test]

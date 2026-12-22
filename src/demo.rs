@@ -15853,6 +15853,92 @@ mod tests {
         );
     }
 
+    #[test]
+    fn attachment_review_previews_video_without_sending_it() {
+        use crate::backend::Command;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("staged"));
+        app.pending.clear();
+        app.video.silence();
+        app.backend.record_demo_commands();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/video/sample.mp4");
+        app.backend
+            .deliver_demo_event(crate::backend::Event::Picked {
+                chat: app.open_chat.clone().unwrap(),
+                paths: vec![path.clone()],
+                documents: false,
+            });
+        render(&mut app, &ctx);
+        assert_eq!(app.pending.len(), 1);
+        app.stage(crate::app::Pending::Document("other.pdf".into()));
+        let start = std::time::Instant::now();
+        loop {
+            if accessible_labels(&mut app, &ctx)
+                .iter()
+                .any(|s| s == "Play video preview")
+            {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 10, "no playable video preview");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.video.message().is_none(), "preview starts paused");
+        assert!(preview_frame(&mut app, &ctx, Vec::new()).area() > 50_000.0);
+        click_review_button(&mut app, &ctx, "Play video preview");
+        assert_eq!(app.video.path(), Some(path.as_path()));
+        click_review_button(&mut app, &ctx, "Pause video preview");
+        assert!(!app.video.is_active());
+        click_review_button(&mut app, &ctx, "Play video preview");
+        click_review_button(&mut app, &ctx, "Attachment 2: other.pdf");
+        assert!(app.video.message().is_none());
+        assert_eq!(app.composer, "Look at these");
+        assert!(
+            !app.backend
+                .take_demo_commands()
+                .iter()
+                .any(|cmd| matches!(cmd, Command::SendFiles { .. } | Command::SendImage { .. }))
+        );
+        click_review_button(&mut app, &ctx, "Send");
+        assert!(app.backend.take_demo_commands().iter().any(|cmd| matches!(
+            cmd, Command::SendFiles { paths, documents: false, caption: Some(caption), .. }
+                if paths == std::slice::from_ref(&path) && caption == "Look at these"
+        )));
+    }
+
+    #[test]
+    fn attachment_review_keeps_the_caption_for_a_broken_video() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("staged"));
+        app.pending.clear();
+        app.settings.enter_sends = true;
+        app.backend.record_demo_commands();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("broken.mp4");
+        std::fs::write(&path, b"not a movie").unwrap();
+        app.actions
+            .push(crate::model::Action::SendFiles(vec![path]));
+        render(&mut app, &ctx);
+        press_key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(app.pending.len(), 1);
+        assert_eq!(app.composer, "Look at these");
+        assert!(
+            !app.backend
+                .take_demo_commands()
+                .iter()
+                .any(|cmd| matches!(cmd, crate::backend::Command::SendFiles { .. }))
+        );
+        click_review_button(&mut app, &ctx, "Discard attachments");
+        assert!(app.pending.is_empty());
+        assert_eq!(app.composer, "Look at these");
+    }
+
     /// The review Send button forwards the original caption through the existing attachment path.
     #[test]
     fn attachment_review_send_button_uses_the_existing_caption_send_path() {
